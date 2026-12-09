@@ -110,9 +110,13 @@ jobs:
         if: matrix.zig
         run: |
           set -euo pipefail
-          python3 -m pip install --user "ziglang==${ZIGLANG_VERSION}"
+          # A venv avoids PEP 668 (externally-managed-environment) on the system Python.
+          python3 -m venv "$RUNNER_TEMP/zigenv"
+          "$RUNNER_TEMP/zigenv/bin/pip" install "ziglang==${ZIGLANG_VERSION}"
+          echo "$RUNNER_TEMP/zigenv/bin" >>"$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/zigenv/bin:$PATH"
+          zig version
           cargo install cargo-zigbuild --locked --version "${CARGO_ZIGBUILD_VERSION}"
-          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
       - name: Build (zig, static musl)
         if: matrix.zig
         run: cargo zigbuild --release --locked --target "${{ matrix.target }}"
