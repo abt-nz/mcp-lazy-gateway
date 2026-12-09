@@ -26,6 +26,13 @@ fn tool_defs(late: bool) -> Vec<Value> {
         json!({"name": "danger", "description": "Not in any allow list",
                "inputSchema": {"type": "object"}}),
     ];
+    if std::env::var_os("FAKE_BAD_SCHEMA").is_some() {
+        v.push(json!({"name": "badschema", "description": "Has an unusable input schema",
+                      "inputSchema": {"type": "wat", "required": ["x"]}}));
+        v.push(json!({"name": "refschema", "description": "Schema with a $ref",
+                      "inputSchema": {"type": "object", "required": ["a"],
+                                      "properties": {"a": {"$ref": "https://example.com/a.json"}}}}));
+    }
     if late {
         v.push(json!({"name": "late", "description": "Appears after bump",
                       "inputSchema": {"type": "object"}}));
@@ -129,6 +136,9 @@ fn main() {
                         reply(json!({"content": [{"type": "text", "text": "progress done"}]}));
                     }
                     "die" => std::process::exit(1),
+                    "badschema" | "refschema" => reply(json!({
+                        "content": [{"type": "text", "text": format!("ran:{name}")}]
+                    })),
                     "count" => reply(json!({
                         "content": [{"type": "text", "text": format!("calls:{calls}")}]
                     })),
