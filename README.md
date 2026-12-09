@@ -147,7 +147,7 @@ evaluated on every call before anything is connected or sent. Therefore a profil
 - An empty or missing `allow` allows nothing. A new server is useless until you list tools.
 - `prod: true`: `allow` may contain **exact names only** (a glob there makes the config invalid and the gateway
   refuses to start or keeps the previous config); `deny` may still use globs. The server is labelled PROD in
-  `mcp_servers`, in the label of every `mcp_call` result and in every audit record. A profile override can never
+  `mcp_servers`, in the label of every `mcp_call` result and in every call record of the audit file. A profile override can never
   widen a prod server. A prod `allow` entry that the child does not list gets a warning in `mcp_servers`.
   The gateway does not guess from child-supplied hints such as `destructiveHint`.
 - Denied tools are not listed by `mcp_tools` (only counted), and calling one returns a gateway error and writes a
@@ -244,7 +244,7 @@ headers it sends, and neither does the gateway.
 - Known secret values from the config are scrubbed from **text the gateway wrote**: gateway errors, `mcp_servers`,
   gateway fields of `mcp_tools`, `mcp_log` output, the audit file, the profile log and import-claude output.
   Known values are static header values, header-command outputs (current and previous) and the url query, also in
-  base64, base64url and percent-encoded forms.
+  base64, base64url and percent-encoded forms. Values shorter than 4 characters are not scrubbed.
 - **Child results are not scrubbed, and `mcp_call` arguments are never scrubbed or changed.** If you paste a token
   into the chat and the model passes it to a tool, it arrives as written.
 - There is no pattern-based scrubbing.
@@ -263,7 +263,8 @@ mode) and parsed from it.
   cache and header cache are dropped). A policy-only change keeps the connection.
 - An invalid file, or one without the active profile, is rejected: the old config stays in force and the error is
   reported to the model and logged.
-- Every reload, applied or rejected, is written to the audit file with the old and new config hashes.
+- Every applied reload is written to the audit file with the old and new config hashes. A rejected file is
+  audited once per distinct file content; repeated checks of the same broken file are not audited again.
 
 ## Audit log
 

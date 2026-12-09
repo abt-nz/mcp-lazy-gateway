@@ -213,7 +213,7 @@ jobs:
 
   publish:
     name: Publish to crates.io
-    needs: [verify, build]
+    needs: [verify, build, release]
     # Final tags only (no -rc). The `crates-io` environment holds the required reviewers
     # and the CARGO_REGISTRY_TOKEN secret; both are configured by the repository operator.
     if: needs.verify.outputs.final == 'true'
