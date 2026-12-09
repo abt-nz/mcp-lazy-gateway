@@ -282,6 +282,16 @@ pub fn run(opts: &ImportOpts) -> Result<String, String> {
         for v in i.headers.values() {
             scrubber.add_secret(v);
         }
+        // A url with userinfo is later refused by the loader; never quote it meanwhile.
+        if let Some(rest) = i.url.split_once("://").map(|(_, r)| r) {
+            let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if let Some((userinfo, _)) = auth.rsplit_once('@') {
+                scrubber.add_secret(userinfo);
+                if let Some((_, pw)) = userinfo.split_once(':') {
+                    scrubber.add_secret(pw);
+                }
+            }
+        }
         if let Some((_, q)) = i.url.split_once('?') {
             scrubber.add_secret(q.split('#').next().unwrap_or(q));
         }
@@ -566,6 +576,7 @@ mod tests {
         let o = opts(&dir, claude, &["bad"]);
         let e = run(&o).unwrap_err();
         assert!(e.contains("would not load") && !e.contains("pw@"), "{e}");
+        assert!(!e.contains("user:pw"), "{e}");
         assert!(!o.config.exists());
         let _ = std::fs::remove_dir_all(dir);
     }

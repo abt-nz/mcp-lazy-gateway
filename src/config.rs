@@ -524,8 +524,6 @@ pub struct Reloader {
     path: PathBuf,
     profile: Option<String>,
     current: Mutex<Arc<Snapshot>>,
-    /// Hash of the last file text that was read but rejected (parse or validation error).
-    rejected: Mutex<Option<String>>,
 }
 
 impl Reloader {
@@ -535,16 +533,7 @@ impl Reloader {
             path,
             profile,
             current: Mutex::new(Arc::new(snap)),
-            rejected: Mutex::new(None),
         })
-    }
-
-    /// Hash of the file text of the most recent rejected reload, if any.
-    pub fn rejected_hash(&self) -> Option<String> {
-        self.rejected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 
     /// The current immutable snapshot (in-flight calls keep the one they took).
@@ -562,7 +551,19 @@ impl Reloader {
     /// The key is compared under a short lock, the file is parsed outside the lock and the
     /// swap happens after re-checking that nobody swapped in the meantime.
     pub fn reload_if_changed(&self) -> Result<Reload, ConfigError> {
-        *self.rejected.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.reload_detailed().0
+    }
+
+    /// Like [`Reloader::reload_if_changed`], and also returns the hash of the file text that
+    /// THIS call read and rejected (parse or validation error), so concurrent callers never
+    /// see each other's hash.
+    pub fn reload_detailed(&self) -> (Result<Reload, ConfigError>, Option<String>) {
+        let mut rejected = None;
+        let r = self.reload_inner(&mut rejected);
+        (r, rejected)
+    }
+
+    fn reload_inner(&self, rejected: &mut Option<String>) -> Result<Reload, ConfigError> {
         for _ in 0..3 {
             let (file, key) = open_checked(&self.path)?;
             let seen = self.lock().key;
@@ -579,8 +580,7 @@ impl Reloader {
             let snap = match parsed {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
-                    *self.rejected.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(crate::hash::sha256_hex(text.as_bytes()));
+                    *rejected = Some(crate::hash::sha256_hex(text.as_bytes()));
                     return Err(e);
                 }
             };
@@ -743,7 +743,12 @@ mod tests {
 
         // invalid change: keep old, report error
         std::fs::write(&p, "{ not json").unwrap();
-        assert!(r.reload_if_changed().is_err());
+        let (res, rej) = r.reload_detailed();
+        assert!(res.is_err());
+        assert_eq!(
+            rej.as_deref(),
+            Some(crate::hash::sha256_hex(b"{ not json").as_str())
+        );
         assert!(!r.snapshot().is_allowed("a", "worse"));
         assert!(r.snapshot().is_allowed("a", "ok"));
 
