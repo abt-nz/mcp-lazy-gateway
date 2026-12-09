@@ -27,8 +27,10 @@ fn tool_defs(late: bool) -> Vec<Value> {
                "inputSchema": {"type": "object"}}),
     ];
     if std::env::var_os("FAKE_BAD_SCHEMA").is_some() {
-        v.push(json!({"name": "badschema", "description": "Has an unusable input schema",
-                      "inputSchema": {"type": "wat", "required": ["x"]}}));
+        v.push(
+            json!({"name": "badschema", "description": "Has an unusable input schema",
+                      "inputSchema": {"type": "wat", "required": ["x"]}}),
+        );
         v.push(json!({"name": "refschema", "description": "Schema with a $ref",
                       "inputSchema": {"type": "object", "required": ["a"],
                                       "properties": {"a": {"$ref": "https://example.com/a.json"}}}}));

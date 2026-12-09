@@ -50,7 +50,7 @@ fn four_static_tools_and_mcp_call_declares_no_output_schema() {
     assert_eq!(names, ["mcp_servers", "mcp_tools", "mcp_call", "mcp_log"]);
     for t in v.as_array().unwrap() {
         if t["name"] == "mcp_call" {
-            assert!(t.get("outputSchema").map_or(true, Value::is_null));
+            assert!(t.get("outputSchema").is_none_or(Value::is_null));
         }
     }
 }
@@ -62,9 +62,8 @@ async fn mcp_servers_is_one_json_document_and_child_text_stays_in_string_fields(
         json!({"web": http_server(&fake.url(), json!({}))}),
     ));
     // connect through a tools call so the child's instructions are known
-    let r = h
-        .gw
-        .tools(ToolsArgs {
+    let r =
+        h.gw.tools(ToolsArgs {
             server: Some("web".into()),
             ..Default::default()
         })
@@ -105,9 +104,8 @@ async fn server_outside_the_active_profile_is_unknown_and_never_contacted() {
     let r = h.call("b", "echo", json!({"text": "x"})).await;
     assert!(is_error(&r));
     assert!(text_of(&r).contains("unknown server"), "{}", text_of(&r));
-    let r = h
-        .gw
-        .tools(ToolsArgs {
+    let r =
+        h.gw.tools(ToolsArgs {
             server: Some("b".into()),
             ..Default::default()
         })
