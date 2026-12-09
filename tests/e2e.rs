@@ -39,9 +39,8 @@ async fn four_tools_mcp_log_stub_and_end_to_end_call() {
         .call_tool(CallToolRequestParams::new("mcp_log"))
         .await
         .unwrap();
-    assert!(serde_json::to_string(&r)
-        .unwrap()
-        .contains("not implemented yet"));
+    let t = serde_json::to_string(&r).unwrap();
+    assert!(t.contains("entries") && t.contains("untrusted"), "{t}");
 
     let r = client
         .peer()
@@ -75,14 +74,31 @@ async fn four_tools_mcp_log_stub_and_end_to_end_call() {
         .contains("echo:over mcp"));
     assert!(v["_meta"]["mcp-lazy-gateway"]["nonce"].is_string());
 
+    let r = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("mcp_log")
+                .with_arguments(json!({"kind": "audit"}).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    let t = serde_json::to_string(&r).unwrap();
+    assert!(
+        t.contains("call-started") && t.contains("call-finished"),
+        "{t}"
+    );
+    assert!(
+        !t.contains("over mcp"),
+        "argument values are never audited: {t}"
+    );
+
     let _ = client.cancel().await;
 }
 
 #[test]
-fn stub_subcommands_exit_non_zero() {
+fn subcommands_without_arguments_exit_non_zero() {
     for sub in ["import-claude", "audit-verify"] {
         let out = std::process::Command::new(BIN).arg(sub).output().unwrap();
         assert!(!out.status.success(), "{sub}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("not implemented"));
     }
 }

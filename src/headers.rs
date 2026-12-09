@@ -104,7 +104,8 @@ impl HeaderResolver {
             &format!("header command for {header} failed ({exit}): {detail}"),
         );
         GwError::gateway(format!(
-            "header command for {header} failed (exit {exit}), see mcp_log"
+            "header command for {header} failed (exit {exit}), see mcp_log(server=\"{}\")",
+            self.server
         ))
     }
 
@@ -214,7 +215,7 @@ mod tests {
         let e = r.resolve().await.unwrap_err();
         assert_eq!(
             e.message,
-            "header command for Authorization failed (exit 3), see mcp_log"
+            "header command for Authorization failed (exit 3), see mcp_log(server=\"srv\")"
         );
         assert!(!e.message.contains("leaked"));
     }
@@ -223,7 +224,9 @@ mod tests {
     async fn missing_program_fails_cleanly() {
         let (r, _s) = resolver(&["/nonexistent/example-helper"], None);
         let e = r.resolve().await.unwrap_err();
-        assert!(e.message.contains("failed (exit spawn), see mcp_log"));
+        assert!(e
+            .message
+            .contains("failed (exit spawn), see mcp_log(server=\"srv\")"));
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -362,6 +362,11 @@ pub struct ChildSlot {
     progress: Arc<ProgressMap>,
     retired: AtomicBool,
     inflight: AtomicUsize,
+    /// A stdio call ended in a transport error: the child is treated as dead until reconnected.
+    stdio_dead: AtomicBool,
+    /// Bumped on every successful connect; lets a late transport error of an older
+    /// connection be told apart from the current one.
+    conn_epoch: AtomicU64,
     last_used: Mutex<Instant>,
 }
 
@@ -408,6 +413,8 @@ impl ChildSlot {
             progress: Arc::new(Mutex::new(ProgressRouter::default())),
             retired: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
+            stdio_dead: AtomicBool::new(false),
+            conn_epoch: AtomicU64::new(0),
             last_used: Mutex::new(Instant::now()),
         })
     }
@@ -447,7 +454,17 @@ impl ChildSlot {
 
     /// Close a stdio child that has been idle for `idle`. Returns true if closed.
     pub async fn idle_close(&self, idle: Duration) -> bool {
-        if self.spec.transport != Transport::Stdio || self.inflight.load(Ordering::SeqCst) > 0 {
+        if self.spec.transport != Transport::Stdio {
+            return false;
+        }
+        // Hold the connection lock from the in-flight check through the take: a call that
+        // starts meanwhile waits for the lock and then reconnects instead of using a
+        // connection that is being closed.
+        let mut guard = match self.conn.try_lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        if self.inflight.load(Ordering::SeqCst) > 0 {
             return false;
         }
         let stale = self
@@ -459,14 +476,16 @@ impl ChildSlot {
         if !stale {
             return false;
         }
-        let has = match self.conn.try_lock() {
-            Ok(g) => g.is_some(),
-            Err(_) => return false,
+        let Some(mut conn) = guard.take() else {
+            return false;
         };
-        if has {
-            self.close().await;
-        }
-        has
+        self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(guard);
+        let _ = conn
+            .service
+            .close_with_timeout(Duration::from_secs(3))
+            .await;
+        true
     }
 
     pub fn generation(&self) -> u64 {
@@ -529,7 +548,7 @@ impl ChildSlot {
     ) -> Result<Peer<RoleClient>, GwError> {
         let mut guard = self.conn.lock().await;
         if let Some(c) = guard.as_ref() {
-            if !c.peer.is_transport_closed() {
+            if !c.peer.is_transport_closed() && !self.stdio_dead.load(Ordering::SeqCst) {
                 return Ok(c.peer.clone());
             }
         }
@@ -563,10 +582,17 @@ impl ChildSlot {
                     info.and_then(|i| i.instructions.clone());
                 self.tools_dirty.store(false, Ordering::SeqCst);
                 let peer = conn.peer.clone();
+                self.conn_epoch.fetch_add(1, Ordering::SeqCst);
+                self.stdio_dead.store(false, Ordering::SeqCst);
                 *guard = Some(conn);
                 Ok(peer)
             }
-            Err(ConnectFailure::Gateway(e)) => Err(e),
+            Err(ConnectFailure::Gateway(e)) => {
+                // e.g. a header command failure: mcp_servers shows it as the state.
+                *self.last_error.lock().unwrap_or_else(|x| x.into_inner()) =
+                    Some(self.sanitize(&e.message));
+                Err(e)
+            }
             Err(ConnectFailure::Auth(m)) | Err(ConnectFailure::Other(m)) => {
                 let m = self.sanitize(&m);
                 self.deps
@@ -668,7 +694,8 @@ impl ChildSlot {
     async fn connect_stdio(&self, timeout: Duration) -> Result<Conn, ConnectFailure> {
         let program = self.spec.command.clone().unwrap_or_default();
         let mut cmd = tokio::process::Command::new(&program);
-        cmd.args(&self.spec.args).env_clear();
+        // kill_on_drop: a child must never outlive the gateway (shutdown, runtime drop).
+        cmd.args(&self.spec.args).env_clear().kill_on_drop(true);
         for k in BASELINE_ENV {
             if let Some(v) = std::env::var_os(k) {
                 cmd.env(k, v);
@@ -721,8 +748,21 @@ impl ChildSlot {
         peer: &Peer<RoleClient>,
         deadline: Instant,
     ) -> Result<Arc<Vec<Value>>, GwError> {
-        // Clear the flag first: a list_changed arriving during the fetch keeps it set.
-        self.tools_dirty.store(false, Ordering::SeqCst);
+        // Clear the flag first (a list_changed arriving during the fetch keeps it set),
+        // but only a successful fetch may leave it cleared.
+        let was_dirty = self.tools_dirty.swap(false, Ordering::SeqCst);
+        let r = self.fetch_tools_inner(peer, deadline).await;
+        if r.is_err() && was_dirty {
+            self.tools_dirty.store(true, Ordering::SeqCst);
+        }
+        r
+    }
+
+    async fn fetch_tools_inner(
+        &self,
+        peer: &Peer<RoleClient>,
+        deadline: Instant,
+    ) -> Result<Arc<Vec<Value>>, GwError> {
         let mut all: Vec<Value> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen: Vec<String> = Vec::new();
@@ -808,6 +848,7 @@ impl ChildSlot {
         mut shutdown: watch::Receiver<bool>,
         progress_out: Option<mpsc::UnboundedSender<ProgressMsg>>,
     ) -> SendOutcome {
+        let epoch = self.conn_epoch.load(Ordering::SeqCst);
         let mut params = CallToolRequestParams::new(tool.to_string());
         if let Some(a) = args {
             params = params.with_arguments(a);
@@ -861,6 +902,14 @@ impl ChildSlot {
             };
             let note = CancelledNotificationParam::new(Some(id), Some(reason.to_string()));
             let _ = tokio::time::timeout(Duration::from_secs(2), peer.notify_cancelled(note)).await;
+        }
+        if self.spec.transport == Transport::Stdio
+            && matches!(outcome, SendOutcome::TransportError(_))
+            && self.conn_epoch.load(Ordering::SeqCst) == epoch
+        {
+            // Only the connection this call ran on may be marked dead; a late error from
+            // a replaced connection must not kill the healthy new one.
+            self.stdio_dead.store(true, Ordering::SeqCst);
         }
         outcome
     }
