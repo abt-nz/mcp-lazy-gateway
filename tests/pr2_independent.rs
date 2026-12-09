@@ -138,7 +138,7 @@ async fn policy_deny_happens_before_any_connect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn label_comes_first_and_child_results_are_unmodified() {
     let h = harness(&config_of(json!({
-        "local": stdio_server(json!({"prod": true, "description": "Example stdio child"}))
+        "local": stdio_server(json!({"prod": true, "allow": ["fail", "echo"], "description": "Example stdio child"}))
     })));
     let r = h.call("local", "fail", json!({})).await;
     assert_eq!(r["isError"], true);
