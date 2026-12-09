@@ -68,7 +68,7 @@ impl<'de> Deserialize<'de> for HeaderValue {
                     let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
                     keys.sort_unstable();
                     return Err(D::Error::custom(format!(
-                        "a header value object needs a \"command\" key (an argv array); found keys: {}",
+                        "a header value object needs a `command` key (an argv array); found keys: {}",
                         keys.join(", ")
                     )));
                 }
@@ -82,7 +82,7 @@ impl<'de> Deserialize<'de> for HeaderValue {
                 Ok(HeaderValue::Command(cmd))
             }
             _ => Err(D::Error::custom(
-                "a header value must be a string or an object with a \"command\" argv array",
+                "a header value must be a string or an object with a `command` argv array",
             )),
         }
     }

@@ -95,8 +95,10 @@ fn main() {
                 match name {
                     "echo" => {
                         // a request of the child while the call is in flight: must be refused
-                        send(&json!({"jsonrpc": "2.0", "id": 9002, "method": "sampling/createMessage",
-                            "params": {"messages": [], "maxTokens": 1}}));
+                        send(
+                            &json!({"jsonrpc": "2.0", "id": 9002, "method": "sampling/createMessage",
+                            "params": {"messages": [], "maxTokens": 1}}),
+                        );
                         let t = args.get("text").and_then(Value::as_str).unwrap_or("");
                         reply(json!({
                             "content": [{"type": "text", "text": format!("echo:{t}")}],
@@ -158,7 +160,10 @@ fn main() {
             _ if id.is_some() && msg.get("method").is_none() => {
                 // a response to a request of ours
                 if let Some(code) = msg.pointer("/error/code") {
-                    eprintln!("fake-stderr: sampling answered with code {code} (id {})", id.as_ref().unwrap());
+                    eprintln!(
+                        "fake-stderr: sampling answered with code {code} (id {})",
+                        id.as_ref().unwrap()
+                    );
                 } else {
                     eprintln!("fake-stderr: sampling was ANSWERED OK");
                 }

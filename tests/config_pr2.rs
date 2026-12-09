@@ -52,7 +52,7 @@ fn url_host_extraction() {
 fn misspelled_header_command_key_gets_a_clear_error() {
     let t = r#"{"servers":{"a":{"transport":"http","url":"https://example.com","headers":{"Authorization":{"comand":["x"],"ttl_s":5}}}}}"#;
     let e = parse(t).unwrap_err().to_string();
-    assert!(e.contains("needs a \"command\" key"), "{e}");
+    assert!(e.contains("needs a `command` key"), "{e}");
     assert!(e.contains("comand"), "{e}");
     assert!(!e.contains("untagged"), "{e}");
     // other mistakes inside a header command are still reported
