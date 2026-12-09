@@ -362,6 +362,8 @@ pub struct ChildSlot {
     progress: Arc<ProgressMap>,
     retired: AtomicBool,
     inflight: AtomicUsize,
+    /// A stdio call ended in a transport error: the child is treated as dead until reconnected.
+    stdio_dead: AtomicBool,
     last_used: Mutex<Instant>,
 }
 
@@ -408,6 +410,7 @@ impl ChildSlot {
             progress: Arc::new(Mutex::new(ProgressRouter::default())),
             retired: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
+            stdio_dead: AtomicBool::new(false),
             last_used: Mutex::new(Instant::now()),
         })
     }
@@ -541,7 +544,7 @@ impl ChildSlot {
     ) -> Result<Peer<RoleClient>, GwError> {
         let mut guard = self.conn.lock().await;
         if let Some(c) = guard.as_ref() {
-            if !c.peer.is_transport_closed() {
+            if !c.peer.is_transport_closed() && !self.stdio_dead.load(Ordering::SeqCst) {
                 return Ok(c.peer.clone());
             }
         }
@@ -575,6 +578,7 @@ impl ChildSlot {
                     info.and_then(|i| i.instructions.clone());
                 self.tools_dirty.store(false, Ordering::SeqCst);
                 let peer = conn.peer.clone();
+                self.stdio_dead.store(false, Ordering::SeqCst);
                 *guard = Some(conn);
                 Ok(peer)
             }
@@ -892,6 +896,11 @@ impl ChildSlot {
             };
             let note = CancelledNotificationParam::new(Some(id), Some(reason.to_string()));
             let _ = tokio::time::timeout(Duration::from_secs(2), peer.notify_cancelled(note)).await;
+        }
+        if self.spec.transport == Transport::Stdio
+            && matches!(outcome, SendOutcome::TransportError(_))
+        {
+            self.stdio_dead.store(true, Ordering::SeqCst);
         }
         outcome
     }
