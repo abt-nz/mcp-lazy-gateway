@@ -143,11 +143,14 @@ impl Config {
     /// Structural validation of the whole config.
     pub fn validate(&self) -> Result<(), ConfigError> {
         for (name, s) in &self.servers {
-            validate_server(name, s).map_err(|e| ConfigError::Invalid(format!("server {name:?}: {e}")))?;
+            validate_server(name, s)
+                .map_err(|e| ConfigError::Invalid(format!("server {name:?}: {e}")))?;
         }
         for (pname, p) in &self.profiles {
             if !valid_name(pname) {
-                return Err(ConfigError::Invalid(format!("profile name {pname:?} is not valid")));
+                return Err(ConfigError::Invalid(format!(
+                    "profile name {pname:?} is not valid"
+                )));
             }
             for sn in &p.servers {
                 if !self.servers.contains_key(sn) {
@@ -186,7 +189,9 @@ fn validate_server(name: &str, s: &ServerConfig) -> Result<(), String> {
         }
         Transport::Stdio => {
             match s.command.as_deref() {
-                None | Some("") => return Err("transport stdio requires a non-empty command".into()),
+                None | Some("") => {
+                    return Err("transport stdio requires a non-empty command".into())
+                }
                 Some(_) => {}
             }
             if s.url.is_some() || !s.headers.is_empty() {
@@ -213,7 +218,9 @@ fn validate_server(name: &str, s: &ServerConfig) -> Result<(), String> {
     }
     if s.prod {
         if let Some(g) = s.allow.iter().find(|a| policy::has_glob(a)) {
-            return Err(format!("prod server: allow entries must be exact tool names, got glob {g:?}"));
+            return Err(format!(
+                "prod server: allow entries must be exact tool names, got glob {g:?}"
+            ));
         }
     }
     Ok(())
@@ -238,7 +245,11 @@ pub struct Snapshot {
 impl Snapshot {
     /// Names of servers visible in the active profile (all servers if no profiles exist).
     pub fn visible_server_names(&self) -> Vec<&str> {
-        match self.profile.as_deref().and_then(|p| self.config.profiles.get(p)) {
+        match self
+            .profile
+            .as_deref()
+            .and_then(|p| self.config.profiles.get(p))
+        {
             Some(p) => {
                 let mut seen = BTreeSet::new();
                 p.servers
@@ -347,10 +358,19 @@ pub fn parse_snapshot(
     })?;
     config.validate()?;
     let profile = resolve_profile(&config, profile)?;
-    Ok(Snapshot { config, profile, key })
+    Ok(Snapshot {
+        config,
+        profile,
+        key,
+    })
 }
 
-fn read_snapshot(path: &Path, file: File, key: ChangeKey, profile: Option<&str>) -> Result<Snapshot, ConfigError> {
+fn read_snapshot(
+    path: &Path,
+    file: File,
+    key: ChangeKey,
+    profile: Option<&str>,
+) -> Result<Snapshot, ConfigError> {
     let p = path.display().to_string();
     let mut text = String::new();
     file.take(MAX_CONFIG_BYTES + 1)
@@ -416,7 +436,12 @@ impl Reloader {
         if key == guard.key {
             return Ok(Reload::Unchanged);
         }
-        let snap = Arc::new(read_snapshot(&self.path, file, key, self.profile.as_deref())?);
+        let snap = Arc::new(read_snapshot(
+            &self.path,
+            file,
+            key,
+            self.profile.as_deref(),
+        )?);
         *guard = snap.clone();
         Ok(Reload::Reloaded(snap))
     }
@@ -427,7 +452,11 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    const KEY: ChangeKey = ChangeKey { mtime_ns: 0, size: 0, inode: 0 };
+    const KEY: ChangeKey = ChangeKey {
+        mtime_ns: 0,
+        size: 0,
+        inode: 0,
+    };
 
     fn parse(text: &str, profile: Option<&str>) -> Result<Snapshot, ConfigError> {
         parse_snapshot(text, profile, KEY, "test")
@@ -501,15 +530,24 @@ mod tests {
 
     #[test]
     fn profile_rules() {
-        assert!(matches!(parse(PROFILED, None), Err(ConfigError::Profile(_))));
-        assert!(matches!(parse(PROFILED, Some("zzz")), Err(ConfigError::Profile(_))));
+        assert!(matches!(
+            parse(PROFILED, None),
+            Err(ConfigError::Profile(_))
+        ));
+        assert!(matches!(
+            parse(PROFILED, Some("zzz")),
+            Err(ConfigError::Profile(_))
+        ));
         let s = parse(PROFILED, Some("p")).unwrap();
         assert_eq!(s.visible_server_names(), vec!["a"]);
         assert!(s.server("b").is_none());
         assert!(s.is_allowed("a", "ok"));
         assert!(!s.is_allowed("a", "bad"));
         assert!(!s.is_allowed("b", "ok"));
-        assert!(matches!(parse(BASIC, Some("p")), Err(ConfigError::Profile(_))));
+        assert!(matches!(
+            parse(BASIC, Some("p")),
+            Err(ConfigError::Profile(_))
+        ));
     }
 
     #[test]
@@ -545,7 +583,10 @@ mod tests {
         // valid change: swap
         let v2 = PROFILED.replace("\"bad\"", "\"worse\"");
         std::fs::write(&p, &v2).unwrap();
-        assert!(matches!(r.reload_if_changed().unwrap(), Reload::Reloaded(_)));
+        assert!(matches!(
+            r.reload_if_changed().unwrap(),
+            Reload::Reloaded(_)
+        ));
         assert!(!r.snapshot().is_allowed("a", "worse"));
 
         // invalid change: keep old, report error

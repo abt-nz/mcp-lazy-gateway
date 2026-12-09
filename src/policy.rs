@@ -139,15 +139,27 @@ mod tests {
     #[test]
     fn override_only_narrows() {
         let s = server(&["get_*"], &[], true);
-        let wide = Override { allow: strs(&["*"]), deny: None };
+        let wide = Override {
+            allow: strs(&["*"]),
+            deny: None,
+        };
         assert!(!is_allowed(&s, Some(&wide), "delete_x"));
-        let narrow = Override { allow: strs(&["get_a"]), deny: None };
+        let narrow = Override {
+            allow: strs(&["get_a"]),
+            deny: None,
+        };
         assert!(is_allowed(&s, Some(&narrow), "get_a"));
         assert!(!is_allowed(&s, Some(&narrow), "get_b"));
-        let deny_only = Override { allow: None, deny: strs(&["get_b"]) };
+        let deny_only = Override {
+            allow: None,
+            deny: strs(&["get_b"]),
+        };
         assert!(is_allowed(&s, Some(&deny_only), "get_a"));
         assert!(!is_allowed(&s, Some(&deny_only), "get_b"));
-        let empty = Override { allow: strs(&[]), deny: None };
+        let empty = Override {
+            allow: strs(&[]),
+            deny: None,
+        };
         assert!(!is_allowed(&s, Some(&empty), "get_a"));
     }
 
