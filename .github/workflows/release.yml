@@ -93,7 +93,7 @@ jobs:
             target: aarch64-unknown-linux-musl
             zig: true
           - label: macos-aarch64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             zig: false
     steps:
@@ -115,7 +115,7 @@ jobs:
           "$RUNNER_TEMP/zigenv/bin/pip" install "ziglang==${ZIGLANG_VERSION}"
           echo "$RUNNER_TEMP/zigenv/bin" >>"$GITHUB_PATH"
           export PATH="$RUNNER_TEMP/zigenv/bin:$PATH"
-          zig version
+          python3 -m ziglang version  # cargo-zigbuild finds zig via `python3 -m ziglang`
           cargo install cargo-zigbuild --locked --version "${CARGO_ZIGBUILD_VERSION}"
       - name: Build (zig, static musl)
         if: matrix.zig
