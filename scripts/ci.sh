@@ -9,9 +9,16 @@ case "$mode" in changed | gate) ;; *)
   ;;
 esac
 
-if [ ! -f Cargo.lock ]; then
-  cargo generate-lockfile
-  echo "::error::Cargo.lock is missing; generated one (see artifact) - commit it"
+echo "toolchain: $(rustc --version) / $(cargo --version)"
+if ! cargo metadata --locked --format-version 1 >/dev/null 2>&1; then
+  # Cargo.lock is missing or does not match Cargo.toml: let cargo repair it and print it
+  # into this log (no artifact is uploaded), so it can be committed.
+  cargo metadata --format-version 1 >/dev/null
+  echo "::error::Cargo.lock is missing or out of date; the repaired file is printed below (base64, 200 columns); commit it"
+  echo "-----BEGIN CARGO.LOCK BASE64-----"
+  base64 -w0 Cargo.lock | fold -w 200
+  echo
+  echo "-----END CARGO.LOCK BASE64-----"
   exit 1
 fi
 
