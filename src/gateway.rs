@@ -208,7 +208,9 @@ impl Gateway {
                 let mut last_hash = self.rejected_hash.lock().unwrap_or_else(|e| e.into_inner());
                 // Dedupe on the file content (falling back to the message when the
                 // file could not be read), never on the message alone.
-                let key = rejected_hash.clone().unwrap_or_else(|| format!("msg:{msg}"));
+                let key = rejected_hash
+                    .clone()
+                    .unwrap_or_else(|| format!("msg:{msg}"));
                 if last_hash.as_deref() != Some(key.as_str()) {
                     *last_hash = Some(key);
                     self.deps
