@@ -19,6 +19,8 @@ permissions:
 
 jobs:
   ci:
+    # Never run fork PR code on the self-hosted runner.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, mcp-lazy-gateway-ci]
     steps:
       - uses: actions/checkout@v4
