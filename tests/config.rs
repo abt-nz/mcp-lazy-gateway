@@ -58,7 +58,10 @@ fn unknown_key_in_header_command_is_error() {
 fn invalid_server_names_are_errors() {
     for name in ["Bad", "-a", "a b", "a.b", "", "ü"] {
         let t = format!(r#"{{"servers":{{"{name}":{}}}}}"#, http(""));
-        assert!(load_text(&t, None).is_err(), "name {name:?} must be rejected");
+        assert!(
+            load_text(&t, None).is_err(),
+            "name {name:?} must be rejected"
+        );
     }
     let long = "a".repeat(65);
     let t = format!(r#"{{"servers":{{"{long}":{}}}}}"#, http(""));
@@ -69,7 +72,10 @@ fn invalid_server_names_are_errors() {
 fn valid_server_names_accepted() {
     for name in ["a", "0a", "a_b-c", &"a".repeat(64)] {
         let t = format!(r#"{{"servers":{{"{name}":{}}}}}"#, http(""));
-        assert!(load_text(&t, None).is_ok(), "name {name:?} must be accepted");
+        assert!(
+            load_text(&t, None).is_ok(),
+            "name {name:?} must be accepted"
+        );
     }
 }
 
