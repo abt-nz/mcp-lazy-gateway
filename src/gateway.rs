@@ -121,6 +121,10 @@ impl Gateway {
 
     fn register_secrets(&self, snap: &Snapshot) {
         for s in snap.config.servers.values() {
+            // The URL query may carry a credential and must never be shown.
+            if let Some(q) = s.url.as_deref().and_then(url_query) {
+                self.deps.scrubber.add_secret(q);
+            }
             for v in s.headers.values() {
                 if let config::HeaderValue::Literal(l) = v {
                     self.deps.scrubber.add_secret(l);
@@ -569,11 +573,14 @@ impl Gateway {
         cfg: &ServerConfig,
         a: &CallArgs,
         arg_value: Value,
-        cancel: CancelFuture,
+        mut cancel: CancelFuture,
         progress: Option<mpsc::UnboundedSender<ProgressMsg>>,
         t0: Instant,
     ) -> (Outcome, Value) {
         let server = a.server.as_str();
+        let mut shutdown = self.shutdown_tx.subscribe();
+        let interrupted_e =
+            || GwError::gateway("not sent: cancelled by the caller or the gateway is shutting down");
         let timeout_s = Self::timeout_for(cfg, &a.tool);
         let deadline = t0 + Duration::from_secs(timeout_s);
         let not_sent = |this: &Self, e: &GwError| {
@@ -589,8 +596,11 @@ impl Gateway {
         };
 
         // Queue for a slot of this child; the wait counts against timeout_s.
-        let permit = match tokio::time::timeout_at(deadline, slot.sem.clone().acquire_owned()).await
-        {
+        let permit = match tokio::select! {
+            biased;
+            _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
+            r = tokio::time::timeout_at(deadline, slot.sem.clone().acquire_owned()) => r,
+        } {
             Ok(Ok(p)) => p,
             Ok(Err(_)) => {
                 return not_sent(
@@ -606,12 +616,14 @@ impl Gateway {
             }
         };
 
-        let peer = match tokio::time::timeout_at(
-            deadline,
-            slot.ensure_connected(self.deps.knobs.connect_timeout),
-        )
-        .await
-        {
+        let peer = match tokio::select! {
+            biased;
+            _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
+            r = tokio::time::timeout_at(
+                deadline,
+                slot.ensure_connected(self.deps.knobs.connect_timeout),
+            ) => r,
+        } {
             Err(_) => {
                 let e = GwError::transport_not_sent(format!(
                     "not sent: connecting did not finish within timeout_s ({timeout_s}s)"
@@ -628,7 +640,12 @@ impl Gateway {
             Some(t) => t,
             None => {
                 fetched = true;
-                match slot.fetch_tools(&peer, deadline).await {
+                let r = tokio::select! {
+                    biased;
+                    _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
+                    r = slot.fetch_tools(&peer, deadline) => r,
+                };
+                match r {
                     Ok(t) => t,
                     Err(e) => return not_sent(self, &e),
                 }
@@ -636,7 +653,12 @@ impl Gateway {
         };
         let mut tool_json = find_tool(&tools, &a.tool);
         if tool_json.is_none() && !fetched {
-            match slot.fetch_tools(&peer, deadline).await {
+            let r = tokio::select! {
+                biased;
+                _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
+                r = slot.fetch_tools(&peer, deadline) => r,
+            };
+            match r {
                 Ok(t) => tool_json = find_tool(&t, &a.tool),
                 Err(e) => return not_sent(self, &e),
             }
@@ -663,6 +685,13 @@ impl Gateway {
             None => "NOT validated (the child gave no input schema)".to_string(),
         };
 
+        // Last check before the call is handed to the transport.
+        tokio::select! {
+            biased;
+            _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
+            _ = std::future::ready(()) => {}
+        }
+
         let outcome = slot
             .send_call(
                 &peer,
@@ -670,7 +699,7 @@ impl Gateway {
                 a.args.clone(),
                 deadline,
                 cancel,
-                self.shutdown_tx.subscribe(),
+                shutdown,
                 progress,
             )
             .await;
@@ -756,5 +785,24 @@ impl Gateway {
     /// The slot of a visible server (tests).
     pub fn slot_for_test(&self, server: &str) -> Option<Arc<ChildSlot>> {
         self.registry.peek(server)
+    }
+}
+
+/// Resolves when the upstream caller cancelled or the gateway is shutting down.
+async fn interrupted(cancel: &mut CancelFuture, shutdown: &mut watch::Receiver<bool>) {
+    tokio::select! {
+        _ = cancel => {}
+        _ = async { let _ = shutdown.wait_for(|v| *v).await; } => {}
+    }
+}
+
+/// The query part of a URL (without `?` and any fragment), if non-empty.
+fn url_query(url: &str) -> Option<&str> {
+    let q = url.split_once('?')?.1;
+    let q = q.split('#').next().unwrap_or(q);
+    if q.is_empty() {
+        None
+    } else {
+        Some(q)
     }
 }

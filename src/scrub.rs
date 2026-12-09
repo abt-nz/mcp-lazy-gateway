@@ -5,13 +5,14 @@
 //! base64, base64url and percent-encoded form. Child results and `mcp_call` arguments
 //! are never passed through here. There is no pattern-based scrubbing.
 
+use std::collections::VecDeque;
 use std::sync::RwLock;
 
 pub const REDACTED: &str = "[redacted]";
 
 /// Shorter secrets are not scrubbed: they would shred unrelated text.
 const MIN_SECRET_LEN: usize = 4;
-/// Upper bound on remembered forms (oldest dropped first).
+/// Upper bound on remembered forms (the oldest by insertion are dropped first).
 const MAX_FORMS: usize = 2048;
 
 const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -56,9 +57,34 @@ pub fn percent_encode(data: &str) -> String {
 }
 
 #[derive(Debug, Default)]
-pub struct Scrubber {
+struct Forms {
     /// Forms to replace, longest first.
-    forms: RwLock<Vec<String>>,
+    by_len: Vec<String>,
+    /// The same forms in insertion order (oldest first), for eviction.
+    by_age: VecDeque<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Scrubber {
+    forms: RwLock<Forms>,
+}
+
+/// Hide the full URL that `reqwest` appends to its errors (`... for url (<url>)`): the URL
+/// query may carry a credential.
+fn strip_url_suffix(text: &str) -> String {
+    const MARK: &str = "for url (";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(MARK) {
+        out.push_str(&rest[..i]);
+        out.push_str("for url (hidden)");
+        let after = &rest[i + MARK.len()..];
+        // The URL has no whitespace; it ends at the first whitespace or at the end.
+        let end = after.find(char::is_whitespace).unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Scrubber {
@@ -92,22 +118,24 @@ impl Scrubber {
         }
         let mut guard = self.forms.write().unwrap_or_else(|e| e.into_inner());
         for f in new {
-            if f.len() >= MIN_SECRET_LEN && !guard.contains(&f) {
-                guard.push(f);
+            if f.len() >= MIN_SECRET_LEN && !guard.by_age.contains(&f) {
+                guard.by_age.push_back(f.clone());
+                guard.by_len.push(f);
             }
         }
-        if guard.len() > MAX_FORMS {
-            let excess = guard.len() - MAX_FORMS;
-            guard.drain(0..excess);
+        while guard.by_age.len() > MAX_FORMS {
+            if let Some(old) = guard.by_age.pop_front() {
+                guard.by_len.retain(|f| *f != old);
+            }
         }
-        guard.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        guard.by_len.sort_by_key(|f| std::cmp::Reverse(f.len()));
     }
 
     /// Replace every known secret form in `text`.
     pub fn scrub(&self, text: &str) -> String {
         let guard = self.forms.read().unwrap_or_else(|e| e.into_inner());
-        let mut out = text.to_string();
-        for f in guard.iter() {
+        let mut out = strip_url_suffix(text);
+        for f in guard.by_len.iter() {
             if out.contains(f.as_str()) {
                 out = out.replace(f.as_str(), REDACTED);
             }
@@ -165,6 +193,27 @@ mod tests {
         assert_eq!(s.scrub("abab"), "abab");
         s.add_secret("longer-secret");
         assert_eq!(s.scrub("nothing here"), "nothing here");
+    }
+
+    #[test]
+    fn eviction_is_by_age_not_length() {
+        let s = Scrubber::new();
+        s.add_secret("a-very-long-static-literal-secret-value-0123456789");
+        for i in 0..(MAX_FORMS + 10) {
+            s.add_secret(&format!("rot-{i:06}"));
+        }
+        // The oldest (the long static literal) goes first; the newest stay known.
+        let last = format!("rot-{:06}", MAX_FORMS + 9);
+        assert!(!s.scrub(&last).contains("rot-"));
+        let g = s.forms.read().unwrap();
+        assert!(g.by_age.len() <= MAX_FORMS && g.by_len.len() == g.by_age.len());
+    }
+
+    #[test]
+    fn reqwest_url_suffix_hidden() {
+        let s = Scrubber::new();
+        let out = s.scrub("error sending request for url (https://example.com/mcp?key=SECRET1)");
+        assert!(!out.contains("SECRET1") && !out.contains("example.com"), "{out}");
     }
 
     #[test]
