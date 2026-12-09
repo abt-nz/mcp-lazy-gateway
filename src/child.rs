@@ -837,7 +837,7 @@ impl ChildSlot {
         self.progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+            .unregister(&key);
         if matches!(
             outcome,
             SendOutcome::Timeout | SendOutcome::Cancelled | SendOutcome::Aborted
