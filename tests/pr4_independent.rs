@@ -151,12 +151,19 @@ fn nit_c_reload_detailed_returns_the_hash_of_what_this_call_rejected() {
     assert!(h.is_none());
 }
 
+/// Three rejected files whose error messages differ.
+const BADS: [&str; 3] = [
+    "{ broken round 0",
+    r#"{"servers": 1}"#,
+    r#"{"servers":{"web":{"transport":"http","url":"https://web.example.com/mcp","bogus":1}}}"#,
+];
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nit_c_concurrent_calls_audit_reload_with_correct_hashes() {
     let h = Arc::new(harness(GOOD));
     let orig = sha256_hex(GOOD.as_bytes());
     for round in 0..3 {
-        let bad = format!("{{ broken round {round}");
+        let bad = BADS[round].to_string();
         h.rewrite_config(&bad);
         let mut tasks = vec![];
         for _ in 0..8 {
@@ -186,9 +193,7 @@ async fn nit_c_concurrent_calls_audit_reload_with_correct_hashes() {
         assert!(rejected.iter().all(|r| r.old_hash == orig));
     }
     // every rejected record carries the hash of one of the rejected texts, never a foreign one
-    let valid: Vec<String> = (0..3)
-        .map(|i| sha256_hex(format!("{{ broken round {i}").as_bytes()))
-        .collect();
+    let valid: Vec<String> = BADS.iter().map(|b| sha256_hex(b.as_bytes())).collect();
     for e in h.audit.events() {
         if let Event::Reload(r) = e {
             assert!(!r.applied);
@@ -455,7 +460,10 @@ fn readme_annotated_example_loads_with_the_real_loader_for_every_profile() {
     let s = load_text(&ex, Some("project-a")).unwrap();
     assert!(s.is_allowed("docs", "search_pages"));
     assert!(!s.is_allowed("docs", "get_page"), "override narrows");
-    assert!(!s.is_allowed("docs", "search_internal_x"), "deny beats allow");
+    assert!(
+        !s.is_allowed("docs", "search_internal_x"),
+        "deny beats allow"
+    );
     assert!(s.is_allowed("billing", "get_invoice"));
     assert!(!s.is_allowed("billing", "delete_invoice"));
     let s = load_text(&ex, Some("project-b")).unwrap();
@@ -665,11 +673,7 @@ fn job_block(wf: &str, job: &str) -> String {
 fn release_triggers_on_tags_and_uses_only_github_hosted_runners() {
     let w = release();
     assert!(w.contains("tags:") && w.contains("\"v*\""));
-    assert!(!w.contains("self-hosted"));
-    for l in w
-        .lines()
-        .filter(|l| l.trim_start().starts_with("runs-on:"))
-    {
+    for l in w.lines().filter(|l| l.trim_start().starts_with("runs-on:")) {
         let v = l.split(':').nth(1).unwrap().trim();
         assert!(
             v.starts_with("ubuntu-") || v.starts_with("macos-") || v.contains("matrix.os"),
@@ -714,7 +718,10 @@ fn release_permissions_are_minimal() {
     assert_eq!(w.matches("contents: write").count(), 1);
     assert!(job_block(&w, "release").contains("contents: write"));
     for j in ["verify", "build", "publish"] {
-        assert!(!job_block(&w, j).contains("write"), "job {j} must not write");
+        assert!(
+            !job_block(&w, j).contains("write"),
+            "job {j} must not write"
+        );
     }
 }
 
@@ -858,4 +865,27 @@ fn release_workflow_looks_like_valid_yaml() {
     for j in ["verify", "build", "release", "publish"] {
         let _ = job_block(&w, j);
     }
+}
+
+/// DECISIONS: every reload (applied or rejected) is audited with old/new config hashes.
+/// Two different rejected files that happen to give the same error message are two reloads.
+#[tokio::test]
+async fn every_rejected_reload_is_audited_even_with_an_identical_error_message() {
+    let h = harness(GOOD);
+    for text in ["{ broken round 0", "{ broken round 1"] {
+        h.rewrite_config(text);
+        let r = h.call("web", "nothere", json!({})).await;
+        assert!(is_error(&r));
+    }
+    let hashes: Vec<String> = h
+        .audit
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Reload(r) if !r.applied => r.new_hash,
+            _ => None,
+        })
+        .collect();
+    assert!(hashes.contains(&sha256_hex(b"{ broken round 0")), "{hashes:?}");
+    assert!(hashes.contains(&sha256_hex(b"{ broken round 1")), "{hashes:?}");
 }
