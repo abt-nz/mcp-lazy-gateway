@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -364,6 +364,9 @@ pub struct ChildSlot {
     inflight: AtomicUsize,
     /// A stdio call ended in a transport error: the child is treated as dead until reconnected.
     stdio_dead: AtomicBool,
+    /// Bumped on every successful connect; lets a late transport error of an older
+    /// connection be told apart from the current one.
+    conn_epoch: AtomicU64,
     last_used: Mutex<Instant>,
 }
 
@@ -411,6 +414,7 @@ impl ChildSlot {
             retired: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
             stdio_dead: AtomicBool::new(false),
+            conn_epoch: AtomicU64::new(0),
             last_used: Mutex::new(Instant::now()),
         })
     }
@@ -578,6 +582,7 @@ impl ChildSlot {
                     info.and_then(|i| i.instructions.clone());
                 self.tools_dirty.store(false, Ordering::SeqCst);
                 let peer = conn.peer.clone();
+                self.conn_epoch.fetch_add(1, Ordering::SeqCst);
                 self.stdio_dead.store(false, Ordering::SeqCst);
                 *guard = Some(conn);
                 Ok(peer)
@@ -843,6 +848,7 @@ impl ChildSlot {
         mut shutdown: watch::Receiver<bool>,
         progress_out: Option<mpsc::UnboundedSender<ProgressMsg>>,
     ) -> SendOutcome {
+        let epoch = self.conn_epoch.load(Ordering::SeqCst);
         let mut params = CallToolRequestParams::new(tool.to_string());
         if let Some(a) = args {
             params = params.with_arguments(a);
@@ -899,7 +905,10 @@ impl ChildSlot {
         }
         if self.spec.transport == Transport::Stdio
             && matches!(outcome, SendOutcome::TransportError(_))
+            && self.conn_epoch.load(Ordering::SeqCst) == epoch
         {
+            // Only the connection this call ran on may be marked dead; a late error from
+            // a replaced connection must not kill the healthy new one.
             self.stdio_dead.store(true, Ordering::SeqCst);
         }
         outcome
