@@ -162,8 +162,8 @@ const BADS: [&str; 3] = [
 async fn nit_c_concurrent_calls_audit_reload_with_correct_hashes() {
     let h = Arc::new(harness(GOOD));
     let orig = sha256_hex(GOOD.as_bytes());
-    for round in 0..3 {
-        let bad = BADS[round].to_string();
+    for (round, bad) in BADS.iter().enumerate() {
+        let bad = bad.to_string();
         h.rewrite_config(&bad);
         let mut tasks = vec![];
         for _ in 0..8 {
@@ -886,6 +886,12 @@ async fn every_rejected_reload_is_audited_even_with_an_identical_error_message()
             _ => None,
         })
         .collect();
-    assert!(hashes.contains(&sha256_hex(b"{ broken round 0")), "{hashes:?}");
-    assert!(hashes.contains(&sha256_hex(b"{ broken round 1")), "{hashes:?}");
+    assert!(
+        hashes.contains(&sha256_hex(b"{ broken round 0")),
+        "{hashes:?}"
+    );
+    assert!(
+        hashes.contains(&sha256_hex(b"{ broken round 1")),
+        "{hashes:?}"
+    );
 }
