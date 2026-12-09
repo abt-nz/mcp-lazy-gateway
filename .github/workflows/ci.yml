@@ -1,0 +1,43 @@
+name: CI
+
+run-name: CI ${{ github.event.inputs.mode || 'gate' }} · ${{ github.head_ref || github.ref_name }}
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "changed or gate"
+        type: choice
+        options: [changed, gate]
+        default: changed
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: [self-hosted, mcp-lazy-gateway-ci]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: CI gate
+        if: github.event_name != 'workflow_dispatch'
+        run: ci-slots run --class gate -- ./scripts/ci.sh gate
+      - name: CI changed
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'changed'
+        run: ci-slots run --class changed -- ./scripts/ci.sh changed
+      - name: CI gate (manual)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'gate'
+        run: ci-slots run --class gate -- ./scripts/ci.sh gate
+      - name: Upload generated lockfile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          if-no-files-found: ignore

@@ -1,0 +1,48 @@
+{
+  "servers": {
+    "docs": {
+      "transport": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": {
+          "command": ["example-token-helper", "--print"],
+          "ttl_s": 300,
+          "timeout_s": 10
+        }
+      },
+      "description": "Example documentation server",
+      "timeout_s": 600,
+      "tool_timeouts": { "long_report": 900 },
+      "allow": ["search_*", "get_page"],
+      "deny": ["search_internal_*"]
+    },
+    "billing": {
+      "transport": "http",
+      "url": "https://billing.example.com/mcp",
+      "headers": { "Authorization": "Bearer REPLACE_ME" },
+      "description": "Example production server",
+      "prod": true,
+      "allow": ["get_invoice", "list_invoices"]
+    },
+    "local-tools": {
+      "transport": "stdio",
+      "command": "example-mcp-server",
+      "args": ["--stdio"],
+      "env": { "EXAMPLE_MODE": "readonly" },
+      "description": "Example local stdio server",
+      "allow": ["*"],
+      "deny": ["delete_*"]
+    }
+  },
+  "profiles": {
+    "project-a": {
+      "servers": ["docs", "billing"],
+      "overrides": {
+        "docs": { "allow": ["search_*"] }
+      }
+    },
+    "project-b": {
+      "servers": ["local-tools"]
+    }
+  }
+}
