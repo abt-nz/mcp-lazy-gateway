@@ -1,0 +1,18 @@
+[package]
+name = "mcp-lazy-gateway"
+version = "0.1.0"
+edition = "2021"
+description = "Stdio MCP gateway that reaches child MCP servers on demand with a tiny constant context footprint"
+license = "MIT"
+repository = "https://github.com/abt-nz/mcp-lazy-gateway"
+readme = "README.md"
+
+[dependencies]
+anyhow = "=1.0.105"
+clap = { version = "=4.6.10", features = ["derive"] }
+libc = "=0.2.191"
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "io-std", "signal"] }
