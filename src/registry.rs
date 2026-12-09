@@ -120,15 +120,14 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::parse_snapshot;
     use crate::child::Knobs;
+    use crate::config::parse_snapshot;
     use crate::log::ProfileLog;
     use crate::scrub::Scrubber;
 
     fn snap(url: &str, inode: u64) -> Snapshot {
-        let text = format!(
-            r#"{{"servers":{{"a":{{"transport":"http","url":"{url}","allow":["x"]}}}}}}"#
-        );
+        let text =
+            format!(r#"{{"servers":{{"a":{{"transport":"http","url":"{url}","allow":["x"]}}}}}}"#);
         let key = ChangeKey {
             mtime_ns: 0,
             size: 0,

@@ -41,14 +41,7 @@ fn h3(config: &str, profile: Option<&str>) -> H3 {
     let reloader = Reloader::new(cfg.clone(), profile.map(str::to_string)).unwrap();
     let config_hash = reloader.snapshot().hash.clone();
     let audit = Arc::new(
-        FileAudit::create(
-            &state,
-            profile,
-            &config_hash,
-            scrubber.clone(),
-            log.clone(),
-        )
-        .unwrap(),
+        FileAudit::create(&state, profile, &config_hash, scrubber.clone(), log.clone()).unwrap(),
     );
     let gw = Gateway::new(
         reloader,
@@ -108,7 +101,11 @@ impl H3 {
         let m = a.as_object().unwrap();
         self.gw
             .log(LogArgs {
-                kind: m.get("kind").and_then(Value::as_str).unwrap_or("log").into(),
+                kind: m
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("log")
+                    .into(),
                 server: m.get("server").and_then(Value::as_str).map(str::to_string),
                 lines: m.get("lines").and_then(Value::as_u64).unwrap_or(50) as usize,
                 query: m.get("query").and_then(Value::as_str).map(str::to_string),
@@ -133,7 +130,9 @@ async fn audit_chain_records_calls_denials_and_reloads() {
         "prodsrv": stdio_server(json!({"prod": true, "allow": ["echo"], "deny": []})),
     }));
     let h = h3(&cfg, None);
-    let r = h.call("local", "echo", json!({"text": "VALUE-MARKER-1"})).await;
+    let r = h
+        .call("local", "echo", json!({"text": "VALUE-MARKER-1"}))
+        .await;
     assert!(!is_error(&r), "{r}");
     let r = h.call("prodsrv", "echo", json!({"text": "x"})).await;
     assert!(!is_error(&r), "{r}");
@@ -142,10 +141,14 @@ async fn audit_chain_records_calls_denials_and_reloads() {
 
     let changed = cfg.replace("Example stdio child", "Changed description");
     h.rewrite(&changed);
-    let r = h.call("local", "echo", json!({"text": "VALUE-MARKER-2"})).await;
+    let r = h
+        .call("local", "echo", json!({"text": "VALUE-MARKER-2"}))
+        .await;
     assert!(!is_error(&r), "{r}");
     h.rewrite("{ this is not json");
-    let r = h.call("local", "echo", json!({"text": "VALUE-MARKER-3"})).await;
+    let r = h
+        .call("local", "echo", json!({"text": "VALUE-MARKER-3"}))
+        .await;
     assert!(!is_error(&r), "an invalid reload keeps the old config: {r}");
 
     assert_eq!(verify_file(h.audit.path()), Ok(12));
@@ -187,7 +190,10 @@ async fn audit_chain_records_calls_denials_and_reloads() {
     let applied = &recs[6]["data"];
     assert_eq!(applied["applied"], true);
     assert_eq!(applied["old_config_hash"], json!(h.config_hash));
-    assert_eq!(applied["new_config_hash"], json!(sha256_hex(changed.as_bytes())));
+    assert_eq!(
+        applied["new_config_hash"],
+        json!(sha256_hex(changed.as_bytes()))
+    );
     let rejected = &recs[9]["data"];
     assert_eq!(rejected["applied"], false);
     assert_eq!(rejected["old_config_hash"], applied["new_config_hash"]);
@@ -197,7 +203,10 @@ async fn audit_chain_records_calls_denials_and_reloads() {
     );
     assert!(rejected["error"].is_string());
     let text = h.audit_text();
-    assert!(!text.contains("VALUE-MARKER"), "argument values must not be audited");
+    assert!(
+        !text.contains("VALUE-MARKER"),
+        "argument values must not be audited"
+    );
     let _ = &h.dir;
     h.gw.close_all().await;
 }
@@ -313,7 +322,9 @@ async fn mcp_log_reads_log_and_audit_feed_of_the_active_profile() {
     let entries = doc["entries"].as_array().unwrap();
     let stderr: Vec<&Value> = entries.iter().filter(|e| e["level"] == "stderr").collect();
     assert!(!stderr.is_empty(), "{doc}");
-    assert!(stderr.iter().all(|e| e["untrusted"] == true && e["source"] == "child"));
+    assert!(stderr
+        .iter()
+        .all(|e| e["untrusted"] == true && e["source"] == "child"));
     assert!(doc["note"].as_str().unwrap().contains("untrusted"));
 
     // audit: one feed, both files of the profile, none of the other profile, time ordered
@@ -324,10 +335,19 @@ async fn mcp_log_reads_log_and_audit_feed_of_the_active_profile() {
         .iter()
         .filter_map(|e| e["data"]["tool"].as_str())
         .collect();
-    assert!(tools.contains(&"from-other-process") && tools.contains(&"echo"), "{doc}");
+    assert!(
+        tools.contains(&"from-other-process") && tools.contains(&"echo"),
+        "{doc}"
+    );
     assert!(!tools.contains(&"from-foreign-profile"), "{doc}");
-    let files: Vec<&str> = entries.iter().map(|e| e["file"].as_str().unwrap()).collect();
-    assert_eq!(files[0], "audit-20200101T000001Z-2.jsonl", "oldest first: {doc}");
+    let files: Vec<&str> = entries
+        .iter()
+        .map(|e| e["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        files[0], "audit-20200101T000001Z-2.jsonl",
+        "oldest first: {doc}"
+    );
     let ts: Vec<&str> = entries.iter().map(|e| e["ts"].as_str().unwrap()).collect();
     let mut sorted = ts.clone();
     sorted.sort();
@@ -374,7 +394,11 @@ async fn child_text_in_the_log_cannot_escape_its_json_field() {
     assert_eq!(entries.len(), 1, "{doc}");
     assert_eq!(entries[0]["untrusted"], true);
     assert!(entries[0]["text"].as_str().unwrap().contains("forged"));
-    assert_eq!(h.log_text().lines().count(), 1, "newlines are escaped in the log");
+    assert_eq!(
+        h.log_text().lines().count(),
+        1,
+        "newlines are escaped in the log"
+    );
     h.gw.close_all().await;
 }
 
@@ -436,11 +460,14 @@ async fn canary_secrets_never_reach_gateway_authored_output() {
     let url_nopad = base64_encode(SECRET.as_bytes(), true, false);
     let pct = percent_encode(&format!("Bearer {SECRET}"));
     for (i, out) in outputs.iter().enumerate() {
-        for needle in [SECRET, QUERY, std_pad.as_str(), url_nopad.as_str(), pct.as_str()] {
-            assert!(
-                !out.contains(needle),
-                "output #{i} leaks {needle:?}: {out}"
-            );
+        for needle in [
+            SECRET,
+            QUERY,
+            std_pad.as_str(),
+            url_nopad.as_str(),
+            pct.as_str(),
+        ] {
+            assert!(!out.contains(needle), "output #{i} leaks {needle:?}: {out}");
         }
     }
 }
@@ -500,7 +527,11 @@ async fn shutdown_aborts_in_flight_calls_and_audits_them() {
         .expect("the call ended")
         .unwrap();
     assert!(is_error(&reply));
-    assert!(text_of(&reply).contains("shutting down"), "{}", text_of(&reply));
+    assert!(
+        text_of(&reply).contains("shutting down"),
+        "{}",
+        text_of(&reply)
+    );
     let recs = h.audit_records();
     let last = recs.last().unwrap();
     assert_eq!(last["kind"], "call-finished");
@@ -519,7 +550,10 @@ async fn reply_conversion_failure_still_names_server_and_warns() {
     )
     .unwrap();
     let text = format!("{resp:?}");
-    assert!(text.contains("local") && text.contains("Example stdio child"), "{text}");
+    assert!(
+        text.contains("local") && text.contains("Example stdio child"),
+        "{text}"
+    );
     assert!(text.contains("may have executed"), "{text}");
 }
 

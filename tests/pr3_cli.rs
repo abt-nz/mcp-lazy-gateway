@@ -28,8 +28,14 @@ fn audit_verify_accepts_an_intact_file_and_names_the_first_broken_line() {
     let dir = TmpDir::new("cli-audit");
     let scrubber = Arc::new(Scrubber::new());
     let log = Arc::new(ProfileLog::discard(scrubber.clone()));
-    let a = FileAudit::create(&dir.path("state"), Some("p"), &sha256_hex(b"c"), scrubber, log)
-        .unwrap();
+    let a = FileAudit::create(
+        &dir.path("state"),
+        Some("p"),
+        &sha256_hex(b"c"),
+        scrubber,
+        log,
+    )
+    .unwrap();
     for i in 0..3 {
         a.call_started(&CallRecord {
             call_id: i,
@@ -58,7 +64,10 @@ fn audit_verify_accepts_an_intact_file_and_names_the_first_broken_line() {
     assert!(s(&o.stderr).contains("line 3"), "{}", s(&o.stderr));
 
     // a missing file is a failure too
-    let o = run(&["audit-verify", &dir.path("nope.jsonl").display().to_string()]);
+    let o = run(&[
+        "audit-verify",
+        &dir.path("nope.jsonl").display().to_string(),
+    ]);
     assert!(!o.status.success());
 }
 
@@ -97,7 +106,10 @@ fn import_claude_writes_a_loadable_config_and_prints_only_names_and_hosts() {
     ]);
     let (out, err) = (s(&o.stdout), s(&o.stderr));
     assert!(o.status.success(), "{err}");
-    assert!(out.contains("docs") && out.contains("mcp.example.com"), "{out}");
+    assert!(
+        out.contains("docs") && out.contains("mcp.example.com"),
+        "{out}"
+    );
     for text in [&out, &err] {
         assert!(!text.contains("canary-import"), "{text}");
     }
@@ -106,7 +118,10 @@ fn import_claude_writes_a_loadable_config_and_prints_only_names_and_hosts() {
     // the gateway's own loader accepts the result
     let snap = config::load(&target, None).unwrap();
     assert!(snap.config.servers["docs"].allow.is_empty());
-    assert!(!snap.is_allowed("docs", "anything"), "imported servers deny everything");
+    assert!(
+        !snap.is_allowed("docs", "anything"),
+        "imported servers deny everything"
+    );
 
     // the same name again is refused without --force and the file is untouched
     let before = std::fs::read_to_string(&target).unwrap();
@@ -156,9 +171,15 @@ fn import_claude_refuses_stdio_unexpanded_variables_and_unknown_names() {
         assert!(!o.status.success(), "{name}");
         let err = s(&o.stderr);
         assert!(err.contains(needle), "{name}: {err}");
-        assert!(!err.contains("canary-import") && !err.contains("EXAMPLE_TOKEN"), "{err}");
+        assert!(
+            !err.contains("canary-import") && !err.contains("EXAMPLE_TOKEN"),
+            "{err}"
+        );
         assert!(!target.exists(), "{name}: nothing is written");
     }
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&claude).unwrap()).unwrap();
-    assert!(v["mcpServers"]["docs"].is_object(), "the Claude config is only read");
+    assert!(
+        v["mcpServers"]["docs"].is_object(),
+        "the Claude config is only read"
+    );
 }

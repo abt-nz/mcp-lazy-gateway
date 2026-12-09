@@ -224,7 +224,9 @@ mod tests {
     async fn missing_program_fails_cleanly() {
         let (r, _s) = resolver(&["/nonexistent/example-helper"], None);
         let e = r.resolve().await.unwrap_err();
-        assert!(e.message.contains("failed (exit spawn), see mcp_log(server=\"srv\")"));
+        assert!(e
+            .message
+            .contains("failed (exit spawn), see mcp_log(server=\"srv\")"));
     }
 
     #[tokio::test]

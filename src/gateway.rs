@@ -641,9 +641,7 @@ impl Gateway {
     /// Call after [`Gateway::shutdown`]: the calls then send `notifications/cancelled` and end `aborted`.
     pub async fn drain(&self, max: Duration) {
         let deadline = Instant::now() + max;
-        while self.active_calls.load(Ordering::SeqCst) > 0
-            && Instant::now() < deadline
-        {
+        while self.active_calls.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -668,11 +666,9 @@ impl Gateway {
             None => None,
             Some(s) => match crate::hash::parse_rfc3339_ms(s) {
                 Some(ms) => Some(ms),
-                None => {
-                    return self.plain_gateway_error(
-                        "mcp_log: `since` must be an RFC 3339 timestamp such as 2026-01-31T12:00:00Z",
-                    )
-                }
+                None => return self.plain_gateway_error(
+                    "mcp_log: `since` must be an RFC 3339 timestamp such as 2026-01-31T12:00:00Z",
+                ),
             },
         };
         let filter = logview::Filter {

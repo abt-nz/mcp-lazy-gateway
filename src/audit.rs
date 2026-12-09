@@ -368,7 +368,10 @@ fn split_line(line: &str) -> Option<(String, &str)> {
     let hash = tail.get(cut..)?;
     let before = tail.get(..cut)?;
     let body = before.strip_suffix(HASH_SUFFIX)?;
-    if !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if !hash
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return None;
     }
     Some((format!("{body}}}"), hash))
@@ -403,7 +406,10 @@ pub fn verify_text(text: &str) -> Result<usize, VerifyError> {
             return Err(fail(n, "sequence number out of order"));
         }
         if v.get("prev").and_then(Value::as_str) != Some(prev.as_str()) {
-            return Err(fail(n, "chain broken (prev does not match the previous record)"));
+            return Err(fail(
+                n,
+                "chain broken (prev does not match the previous record)",
+            ));
         }
         let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
         if i == 0 {
@@ -412,15 +418,19 @@ pub fn verify_text(text: &str) -> Result<usize, VerifyError> {
             }
             let d = v.get("data");
             let ok = d.is_some_and(|d| {
-                d.get("profile").is_some_and(|p| p.is_string() || p.is_null())
-                    && d.get("config_hash").and_then(Value::as_str).is_some_and(|h| {
-                        h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
-                    })
+                d.get("profile")
+                    .is_some_and(|p| p.is_string() || p.is_null())
+                    && d.get("config_hash")
+                        .and_then(Value::as_str)
+                        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
                     && d.get("version").is_some_and(Value::is_string)
                     && d.get("pid").is_some_and(Value::is_u64)
             });
             if !ok {
-                return Err(fail(n, "genesis record lacks profile, config_hash, version or pid"));
+                return Err(fail(
+                    n,
+                    "genesis record lacks profile, config_hash, version or pid",
+                ));
             }
         } else if !KINDS.contains(&kind) {
             return Err(fail(n, "unknown record kind"));
@@ -433,7 +443,8 @@ pub fn verify_text(text: &str) -> Result<usize, VerifyError> {
 
 /// Verify an audit file on disk.
 pub fn verify_file(path: &Path) -> Result<usize, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e.kind()))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e.kind()))?;
     let text = String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())?;
     verify_text(&text).map_err(|e| format!("broken at line {}: {}", e.line, e.reason))
 }
@@ -465,8 +476,8 @@ mod tests {
         let dir = temp_dir(tag);
         let scrubber = Arc::new(Scrubber::new());
         let log = Arc::new(ProfileLog::discard(scrubber.clone()));
-        let a = FileAudit::create(&dir, Some("p"), &sha256_hex(b"cfg"), scrubber.clone(), log)
-            .unwrap();
+        let a =
+            FileAudit::create(&dir, Some("p"), &sha256_hex(b"cfg"), scrubber.clone(), log).unwrap();
         (dir, a, scrubber)
     }
 
@@ -474,7 +485,11 @@ mod tests {
     fn writes_a_verifiable_chain() {
         let (dir, a, _) = make("chain");
         a.call_started(&sample(1)).unwrap();
-        a.call_finished(&sample(1), &Outcome::Ok { child_error: false }, Duration::from_millis(5));
+        a.call_finished(
+            &sample(1),
+            &Outcome::Ok { child_error: false },
+            Duration::from_millis(5),
+        );
         a.policy_deny(&sample(2));
         a.reload(&ReloadRecord {
             applied: false,
@@ -486,7 +501,10 @@ mod tests {
         assert_eq!(verify_text(&text), Ok(5));
         assert_eq!(verify_file(a.path()), Ok(5));
         let name = a.path().file_name().unwrap().to_string_lossy().to_string();
-        assert!(name.starts_with("audit-") && name.ends_with(".jsonl"), "{name}");
+        assert!(
+            name.starts_with("audit-") && name.ends_with(".jsonl"),
+            "{name}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

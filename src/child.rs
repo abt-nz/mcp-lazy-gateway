@@ -474,7 +474,10 @@ impl ChildSlot {
         };
         self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
         drop(guard);
-        let _ = conn.service.close_with_timeout(Duration::from_secs(3)).await;
+        let _ = conn
+            .service
+            .close_with_timeout(Duration::from_secs(3))
+            .await;
         true
     }
 

@@ -166,7 +166,11 @@ fn convert(name: &str, scope: &str, v: &Value) -> Result<Imported, String> {
                 headers.insert(h.clone(), s.to_string());
             }
         }
-        Some(_) => return Err(format!("server {name:?} ({scope}): headers is not an object")),
+        Some(_) => {
+            return Err(format!(
+                "server {name:?} ({scope}): headers is not an object"
+            ))
+        }
     }
     Ok(Imported {
         name: name.to_string(),
@@ -421,7 +425,10 @@ mod tests {
         let claude = sample(&dir);
         let o = opts(&dir, claude, &["docs", "local-one"]);
         let out = run(&o).unwrap();
-        assert!(out.contains("docs") && out.contains("mcp.example.com"), "{out}");
+        assert!(
+            out.contains("docs") && out.contains("mcp.example.com"),
+            "{out}"
+        );
         assert!(!out.contains("canary"), "{out}");
         let text = std::fs::read_to_string(&o.config).unwrap();
         let mode = std::fs::metadata(&o.config).unwrap().permissions().mode() & 0o777;
@@ -435,7 +442,10 @@ mod tests {
         let cfg: Config = serde_json::from_str(&text).unwrap();
         cfg.validate().unwrap();
         assert!(cfg.servers["docs"].allow.is_empty());
-        assert!(text.contains("canary-hdr-1"), "header is copied to the file");
+        assert!(
+            text.contains("canary-hdr-1"),
+            "header is copied to the file"
+        );
         // no temp files left
         let names: Vec<_> = std::fs::read_dir(o.config.parent().unwrap())
             .unwrap()
@@ -496,8 +506,7 @@ mod tests {
         o2.force = true;
         let out = run(&o2).unwrap();
         assert!(out.contains("replaced docs"), "{out}");
-        let v: Value =
-            serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
         assert_eq!(v["profiles"], existing["profiles"]);
         assert_eq!(v["servers"]["other"], existing["servers"]["other"]);
         assert_eq!(v["servers"]["docs"]["allow"], json!(["get_page"]));
@@ -533,10 +542,15 @@ mod tests {
         );
         let o = opts(&dir, claude, &["shared", "both"]);
         run(&o).unwrap();
-        let v: Value =
-            serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
-        assert_eq!(v["servers"]["shared"]["url"], json!("https://project.example.com/mcp"));
-        assert_eq!(v["servers"]["both"]["url"], json!("https://local.example.com/both"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
+        assert_eq!(
+            v["servers"]["shared"]["url"],
+            json!("https://project.example.com/mcp")
+        );
+        assert_eq!(
+            v["servers"]["both"]["url"],
+            json!("https://local.example.com/both")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
