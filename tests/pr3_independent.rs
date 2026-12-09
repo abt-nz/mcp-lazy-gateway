@@ -767,7 +767,7 @@ async fn header_command_failure_is_visible_in_mcp_servers() {
 async fn secret_straddling_the_300_char_boundary_is_not_leaked_by_a_cut() {
     let fake = FakeHttp::start().await;
     let root = TmpDir::new("p3i-cap");
-    let secret = "CANARY-CAPSECRET-5e8b17f3";
+    let secret = "CANARY-CAPSECRET-5e8b17f3"; // gitleaks:allow (test canary, not a secret)
     let mut servers = serde_json::Map::new();
     // The secret is part of the URL path (and a header value), so an error text that quotes
     // the URL carries it at a position that depends on the padding in front of it.
