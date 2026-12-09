@@ -1,0 +1,838 @@
+//! One child server: lazy connection, tool cache, circuit breaker, the single `tools/call`
+//! primitive and the rmcp client handler that refuses everything a child may ask of us.
+//!
+//! Replay rule: a call is "sent" once it was handed to the transport and is never sent
+//! again by the gateway. The only resend is rmcp's own re-initialize-and-resend-once after
+//! an HTTP 404 that directly answers that POST while a session id was in use (the request
+//! was then not processed, per the MCP transport specification).
+
+#![allow(deprecated)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use reqwest::header::{HeaderName, HeaderValue as HttpHeaderValue};
+use rmcp::model::{
+    CallToolRequestParams, CancelledNotificationParam, ClientCapabilities, ClientConfig,
+    ClientRequest, CreateMessageRequestParams, CreateMessageResult, ElicitRequestParams,
+    ElicitResult, ErrorCode, Implementation, ListRootsResult, ListToolsRequest,
+    LoggingMessageNotificationParam, ProgressNotificationParam, Request, ServerResult,
+};
+use rmcp::service::{
+    NotificationContext, Peer, PeerRequestOptions, RequestContext, RoleClient, RunningService,
+    ServiceError,
+};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::{ClientHandler, ErrorData as McpError, ServiceExt};
+use serde_json::{json, Map, Value};
+use tokio::io::AsyncReadExt;
+use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::time::Instant;
+
+use crate::config::{HeaderValue, ServerConfig, Transport};
+use crate::error::{cap_chars, GwError};
+use crate::headers::HeaderResolver;
+use crate::log::ProfileLog;
+use crate::scrub::Scrubber;
+
+/// Tunables shared by all children of a gateway.
+#[derive(Debug, Clone)]
+pub struct Knobs {
+    /// Time allowed for connect + initialize of one attempt.
+    pub connect_timeout: Duration,
+    /// Consecutive connect/initialize failures that open the breaker.
+    pub breaker_threshold: u32,
+    /// How long an open breaker refuses new connect attempts.
+    pub breaker_cooldown: Duration,
+    /// Concurrent calls per child.
+    pub permits: usize,
+    /// Idle time after which a stdio child is closed.
+    pub idle_close: Duration,
+}
+
+impl Default for Knobs {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(30),
+            breaker_threshold: 3,
+            breaker_cooldown: Duration::from_secs(30),
+            permits: 4,
+            idle_close: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Everything a child needs from the gateway.
+#[derive(Debug)]
+pub struct Deps {
+    pub scrubber: Arc<Scrubber>,
+    pub log: Arc<ProfileLog>,
+    pub knobs: Knobs,
+}
+
+/// The part of a server config whose change means a new connection generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnSpec {
+    pub transport: Transport,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, HeaderValue>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl ConnSpec {
+    pub fn from_config(s: &ServerConfig) -> Self {
+        Self {
+            transport: s.transport,
+            url: s.url.clone(),
+            headers: s.headers.clone(),
+            command: s.command.clone(),
+            args: s.args.clone(),
+            env: s.env.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// circuit breaker
+
+/// Counts connect/initialize failures only; tool-call failures never reach it.
+#[derive(Debug, Default)]
+pub struct Breaker {
+    failures: u32,
+    open_until: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl Breaker {
+    /// `Err(reason)` while the breaker is open.
+    pub fn check(&self, now: Instant) -> Result<(), String> {
+        match self.open_until {
+            Some(until) if now < until => Err(format!(
+                "circuit breaker open after {} failed connect attempts, retry in {}s; last error: {}",
+                self.failures,
+                until.saturating_duration_since(now).as_secs() + 1,
+                self.last_error.as_deref().unwrap_or("unknown")
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn on_failure(&mut self, now: Instant, threshold: u32, cooldown: Duration, err: &str) {
+        self.failures = self.failures.saturating_add(1);
+        self.last_error = Some(err.to_string());
+        if self.failures >= threshold {
+            self.open_until = Some(now + cooldown);
+        }
+    }
+
+    pub fn on_success(&mut self) {
+        *self = Breaker::default();
+    }
+
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// client handler
+
+/// A progress notification of the child, forwarded upstream by the caller.
+#[derive(Debug, Clone)]
+pub struct ProgressMsg {
+    pub progress: f64,
+    pub total: Option<f64>,
+    pub message: Option<String>,
+}
+
+type ProgressMap = Mutex<HashMap<String, mpsc::UnboundedSender<ProgressMsg>>>;
+
+/// The gateway advertises no client capabilities. Anything a child asks of us is answered
+/// with method-not-found; its log notifications go to the profile log.
+#[derive(Clone)]
+pub struct ChildHandler {
+    name: String,
+    log: Arc<ProfileLog>,
+    tools_dirty: Arc<AtomicBool>,
+    progress: Arc<ProgressMap>,
+}
+
+fn not_found(method: &str) -> McpError {
+    McpError::new(
+        ErrorCode::METHOD_NOT_FOUND,
+        format!("{method}: not supported by this client"),
+        None,
+    )
+}
+
+impl ClientHandler for ChildHandler {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("mcp-lazy-gateway", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    async fn create_message(
+        &self,
+        _params: CreateMessageRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<CreateMessageResult, McpError> {
+        self.log.write("warn", Some(&self.name), "child asked for sampling; refused");
+        Err(not_found("sampling/createMessage"))
+    }
+
+    async fn list_roots(
+        &self,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ListRootsResult, McpError> {
+        self.log.write("warn", Some(&self.name), "child asked for roots; refused");
+        Err(not_found("roots/list"))
+    }
+
+    async fn create_elicitation(
+        &self,
+        _request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, McpError> {
+        self.log.write("warn", Some(&self.name), "child asked for elicitation; refused");
+        Err(not_found("elicitation/create"))
+    }
+
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let key = serde_json::to_string(&params.progress_token).unwrap_or_default();
+        let sink = self
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(tx) = sink {
+            let _ = tx.send(ProgressMsg {
+                progress: params.progress,
+                total: params.total,
+                message: params.message,
+            });
+        }
+    }
+
+    async fn on_logging_message(
+        &self,
+        params: LoggingMessageNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let data = match &params.data {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        self.log.write(
+            "child-log",
+            Some(&self.name),
+            &format!(
+                "{:?} {}: {}",
+                params.level,
+                params.logger.as_deref().unwrap_or("-"),
+                data
+            ),
+        );
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.tools_dirty.store(true, Ordering::SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// connection
+
+struct Conn {
+    service: RunningService<RoleClient, ChildHandler>,
+    peer: Peer<RoleClient>,
+}
+
+enum ConnectFailure {
+    /// Failure of the gateway itself (header command); not counted by the breaker.
+    Gateway(GwError),
+    /// The child answered 401 at connect/initialize.
+    Auth(String),
+    Other(String),
+}
+
+fn looks_like_401(s: &str) -> bool {
+    s.contains("HTTP 401") || s.contains("401 Unauthorized") || s.contains("authorization required")
+}
+
+/// Environment variables a stdio child gets besides the explicitly configured ones.
+const BASELINE_ENV: [&str; 7] = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME"];
+
+/// A call outcome as seen at the transport level.
+#[derive(Debug)]
+pub enum SendOutcome {
+    /// `tools/call` result as JSON (`content`, `structuredContent`, `isError`, `_meta`).
+    Done(Value),
+    /// The child answered with a JSON-RPC error.
+    ChildRpcError(String),
+    /// The request never reached the transport.
+    NotSent(String),
+    /// Sent, then the transport failed.
+    TransportError(String),
+    Timeout,
+    Cancelled,
+    Aborted,
+}
+
+pub type CancelFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+pub struct ChildSlot {
+    pub name: String,
+    pub generation: u64,
+    pub spec: ConnSpec,
+    deps: Arc<Deps>,
+    pub sem: Arc<Semaphore>,
+    conn: tokio::sync::Mutex<Option<Conn>>,
+    tools: Mutex<Option<Arc<Vec<Value>>>>,
+    tools_dirty: Arc<AtomicBool>,
+    breaker: Mutex<Breaker>,
+    last_error: Mutex<Option<String>>,
+    instructions: Mutex<Option<String>>,
+    resolver: HeaderResolver,
+    progress: Arc<ProgressMap>,
+    retired: AtomicBool,
+    inflight: AtomicUsize,
+    last_used: Mutex<Instant>,
+}
+
+/// Keeps a slot alive and counted as busy; a retired slot closes when the last guard drops.
+pub struct InflightGuard {
+    slot: Arc<ChildSlot>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        *self.slot.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        let left = self.slot.inflight.fetch_sub(1, Ordering::SeqCst) - 1;
+        if left == 0 && self.slot.retired.load(Ordering::SeqCst) {
+            self.slot.spawn_close();
+        }
+    }
+}
+
+impl ChildSlot {
+    pub fn new(name: &str, generation: u64, cfg: &ServerConfig, deps: Arc<Deps>) -> Arc<Self> {
+        let resolver = HeaderResolver::new(
+            name,
+            cfg.headers.clone(),
+            deps.scrubber.clone(),
+            deps.log.clone(),
+        );
+        Arc::new(Self {
+            name: name.to_string(),
+            generation,
+            spec: ConnSpec::from_config(cfg),
+            sem: Arc::new(Semaphore::new(deps.knobs.permits.max(1))),
+            deps,
+            conn: tokio::sync::Mutex::new(None),
+            tools: Mutex::new(None),
+            tools_dirty: Arc::new(AtomicBool::new(false)),
+            breaker: Mutex::new(Breaker::default()),
+            last_error: Mutex::new(None),
+            instructions: Mutex::new(None),
+            resolver,
+            progress: Arc::new(Mutex::new(HashMap::new())),
+            retired: AtomicBool::new(false),
+            inflight: AtomicUsize::new(0),
+            last_used: Mutex::new(Instant::now()),
+        })
+    }
+
+    pub fn begin(self: &Arc<Self>) -> InflightGuard {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        InflightGuard { slot: self.clone() }
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Mark as retired: no new calls are routed here; the connection closes once drained.
+    pub fn retire(self: &Arc<Self>) {
+        self.retired.store(true, Ordering::SeqCst);
+        if self.inflight.load(Ordering::SeqCst) == 0 {
+            self.spawn_close();
+        }
+    }
+
+    fn spawn_close(self: &Arc<Self>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let me = self.clone();
+            handle.spawn(async move { me.close().await });
+        }
+    }
+
+    /// Close the connection (if any) and forget the tool cache.
+    pub async fn close(&self) {
+        let conn = self.conn.lock().await.take();
+        self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut c) = conn {
+            let _ = c.service.close_with_timeout(Duration::from_secs(3)).await;
+        }
+    }
+
+    /// Close a stdio child that has been idle for `idle`. Returns true if closed.
+    pub async fn idle_close(&self, idle: Duration) -> bool {
+        if self.spec.transport != Transport::Stdio || self.inflight.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let stale = self
+            .last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+            >= idle;
+        if !stale {
+            return false;
+        }
+        let has = match self.conn.try_lock() {
+            Ok(g) => g.is_some(),
+            Err(_) => return false,
+        };
+        if has {
+            self.close().await;
+        }
+        has
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// `connected`, `error: <scrubbed>` or `not yet connected`; never connects.
+    pub fn state(&self) -> String {
+        if let Ok(g) = self.conn.try_lock() {
+            if let Some(c) = g.as_ref() {
+                if !c.peer.is_transport_closed() {
+                    return "connected".to_string();
+                }
+            }
+        }
+        match self
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+        {
+            Some(e) => format!("error: {e}"),
+            None => "not yet connected".to_string(),
+        }
+    }
+
+    pub fn instructions(&self) -> Option<String> {
+        self.instructions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The cached tool list, unless it is absent or invalidated by `list_changed`.
+    pub fn cached_tools(&self) -> Option<Arc<Vec<Value>>> {
+        if self.tools_dirty.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.tools.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn failures(&self) -> u32 {
+        self.breaker.lock().unwrap_or_else(|e| e.into_inner()).failures()
+    }
+
+    fn sanitize(&self, msg: &str) -> String {
+        let one_line = msg.replace(['\r', '\n'], " ");
+        cap_chars(&self.deps.scrubber.scrub(&one_line), 300)
+    }
+
+    // ----- connect -------------------------------------------------------------------
+
+    /// A live peer, connecting first if needed. Never forces a connect for state queries.
+    pub async fn ensure_connected(&self, connect_timeout: Duration) -> Result<Peer<RoleClient>, GwError> {
+        let mut guard = self.conn.lock().await;
+        if let Some(c) = guard.as_ref() {
+            if !c.peer.is_transport_closed() {
+                return Ok(c.peer.clone());
+            }
+        }
+        // A dead connection is dropped and its cache is stale.
+        if let Some(old) = guard.take() {
+            drop(old);
+        }
+        self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
+
+        let now = Instant::now();
+        if let Err(reason) = self.breaker.lock().unwrap_or_else(|e| e.into_inner()).check(now) {
+            return Err(GwError::transport_not_sent(format!(
+                "{reason}; see mcp_log(server=\"{}\")",
+                self.name
+            )));
+        }
+        match self.connect_with_retry(connect_timeout).await {
+            Ok(conn) => {
+                self.breaker.lock().unwrap_or_else(|e| e.into_inner()).on_success();
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let info = conn.peer.peer_info();
+                *self.instructions.lock().unwrap_or_else(|e| e.into_inner()) =
+                    info.and_then(|i| i.instructions.clone());
+                self.tools_dirty.store(false, Ordering::SeqCst);
+                let peer = conn.peer.clone();
+                *guard = Some(conn);
+                Ok(peer)
+            }
+            Err(ConnectFailure::Gateway(e)) => Err(e),
+            Err(ConnectFailure::Auth(m)) | Err(ConnectFailure::Other(m)) => {
+                let m = self.sanitize(&m);
+                self.deps.log.write("error", Some(&self.name), &format!("connect failed: {m}"));
+                self.breaker.lock().unwrap_or_else(|e| e.into_inner()).on_failure(
+                    Instant::now(),
+                    self.deps.knobs.breaker_threshold,
+                    self.deps.knobs.breaker_cooldown,
+                    &m,
+                );
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.clone());
+                Err(GwError::transport_not_sent(format!(
+                    "cannot connect (call not sent): {m}; see mcp_log(server=\"{}\")",
+                    self.name
+                )))
+            }
+        }
+    }
+
+    async fn connect_with_retry(&self, timeout: Duration) -> Result<Conn, ConnectFailure> {
+        match self.connect_once(timeout).await {
+            Err(ConnectFailure::Auth(first))
+                if self.spec.transport == Transport::Http && self.resolver.has_commands() =>
+            {
+                // 401 at connect/initialize: re-resolve the header command once and retry
+                // the connect. A sent tools/call never gets this treatment.
+                self.deps.log.write(
+                    "warn",
+                    Some(&self.name),
+                    &format!("401 at connect ({first}); re-resolving header commands and retrying once"),
+                );
+                self.resolver.invalidate().await;
+                self.connect_once(timeout).await
+            }
+            other => other,
+        }
+    }
+
+    fn handler(&self) -> ChildHandler {
+        ChildHandler {
+            name: self.name.clone(),
+            log: self.deps.log.clone(),
+            tools_dirty: self.tools_dirty.clone(),
+            progress: self.progress.clone(),
+        }
+    }
+
+    async fn connect_once(&self, timeout: Duration) -> Result<Conn, ConnectFailure> {
+        match self.spec.transport {
+            Transport::Http => self.connect_http(timeout).await,
+            Transport::Stdio => self.connect_stdio(timeout).await,
+        }
+    }
+
+    async fn connect_http(&self, timeout: Duration) -> Result<Conn, ConnectFailure> {
+        let url = self.spec.url.clone().unwrap_or_default();
+        let headers = self.resolver.resolve().await.map_err(ConnectFailure::Gateway)?;
+        let mut map: HashMap<HeaderName, HttpHeaderValue> = HashMap::new();
+        for (n, v) in headers {
+            let name = HeaderName::from_bytes(n.as_bytes()).map_err(|_| {
+                ConnectFailure::Gateway(GwError::gateway(format!("invalid header name {n:?}")))
+            })?;
+            let mut val = HttpHeaderValue::from_str(&v).map_err(|_| {
+                ConnectFailure::Gateway(GwError::gateway(format!(
+                    "the value of header {n} is not a valid HTTP header value"
+                )))
+            })?;
+            val.set_sensitive(true);
+            map.insert(name, val);
+        }
+        // Connect timeout only: no total request timeout (calls can run for minutes), no
+        // redirects (a followed redirect could resend a POST), no hidden retries.
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|e| {
+                ConnectFailure::Gateway(GwError::gateway(format!("cannot build HTTP client: {e}")))
+            })?;
+        let config = StreamableHttpClientTransportConfig::with_uri(url)
+            .custom_headers(map)
+            .reinit_on_expired_session(true);
+        let transport = StreamableHttpClientTransport::with_client(client, config);
+        self.serve(transport, timeout).await
+    }
+
+    async fn connect_stdio(&self, timeout: Duration) -> Result<Conn, ConnectFailure> {
+        let program = self.spec.command.clone().unwrap_or_default();
+        let mut cmd = tokio::process::Command::new(&program);
+        cmd.args(&self.spec.args).env_clear();
+        for k in BASELINE_ENV {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        for (k, v) in &self.spec.env {
+            cmd.env(k, v);
+        }
+        let (transport, stderr) = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| ConnectFailure::Other(format!("cannot start command: {}", e.kind())))?;
+        if let Some(stderr) = stderr {
+            spawn_stderr_pump(stderr, self.name.clone(), self.deps.log.clone());
+        }
+        self.serve(transport, timeout).await
+    }
+
+    async fn serve<T, E, A>(&self, transport: T, timeout: Duration) -> Result<Conn, ConnectFailure>
+    where
+        T: rmcp::transport::IntoTransport<RoleClient, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let fut = self.handler().serve(transport);
+        match tokio::time::timeout(timeout, fut).await {
+            Err(_) => Err(ConnectFailure::Other(format!(
+                "initialize timed out after {}s",
+                timeout.as_secs()
+            ))),
+            Ok(Err(e)) => {
+                let text = format!("{e}");
+                if e.is_authorization_required() || looks_like_401(&text) {
+                    Err(ConnectFailure::Auth(text))
+                } else {
+                    Err(ConnectFailure::Other(text))
+                }
+            }
+            Ok(Ok(service)) => {
+                let peer = service.peer().clone();
+                Ok(Conn { service, peer })
+            }
+        }
+    }
+
+    // ----- tools/list ----------------------------------------------------------------
+
+    /// Fetch the full tool list (all pages) and install it as the cache.
+    pub async fn fetch_tools(&self, peer: &Peer<RoleClient>, deadline: Instant) -> Result<Arc<Vec<Value>>, GwError> {
+        // Clear the flag first: a list_changed arriving during the fetch keeps it set.
+        self.tools_dirty.store(false, Ordering::SeqCst);
+        let mut all: Vec<Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen: Vec<String> = Vec::new();
+        for _page in 0..200 {
+            let params = cursor
+                .as_ref()
+                .and_then(|c| serde_json::from_value(json!({ "cursor": c })).ok());
+            let req = ClientRequest::ListToolsRequest(ListToolsRequest {
+                method: Default::default(),
+                params,
+                extensions: Default::default(),
+            });
+            let res = match tokio::time::timeout_at(deadline, peer.send_request(req)).await {
+                Err(_) => return Err(GwError::transport_not_sent("tools/list timed out")),
+                Ok(Err(e)) => {
+                    return Err(GwError::transport_not_sent(format!(
+                        "tools/list failed: {}",
+                        self.sanitize(&e.to_string())
+                    )))
+                }
+                Ok(Ok(r)) => r,
+            };
+            let ServerResult::ListToolsResult(list) = res else {
+                return Err(GwError::transport_not_sent("tools/list: unexpected response type"));
+            };
+            let v = serde_json::to_value(&list).unwrap_or(Value::Null);
+            if let Some(tools) = v.get("tools").and_then(Value::as_array) {
+                all.extend(tools.iter().cloned());
+            }
+            match v.get("nextCursor").and_then(Value::as_str) {
+                Some(next) if !next.is_empty() => {
+                    if seen.iter().any(|s| s == next) {
+                        break; // a child looping on its own cursors
+                    }
+                    seen.push(next.to_string());
+                    cursor = Some(next.to_string());
+                }
+                _ => break,
+            }
+            if all.len() > 50_000 {
+                break;
+            }
+        }
+        let arc = Arc::new(all);
+        *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = Some(arc.clone());
+        Ok(arc)
+    }
+
+    /// Connect (if needed) and fetch the tool list; used by `refresh=true` and first use.
+    pub async fn refresh_tools(self: Arc<Self>, connect_timeout: Duration) -> Result<Arc<Vec<Value>>, GwError> {
+        let deadline = Instant::now() + connect_timeout;
+        let peer = match tokio::time::timeout_at(deadline, self.ensure_connected(connect_timeout)).await {
+            Err(_) => {
+                return Err(GwError::transport_not_sent(format!(
+                    "connect timed out after {}s",
+                    connect_timeout.as_secs()
+                )))
+            }
+            Ok(r) => r?,
+        };
+        self.fetch_tools(&peer, deadline).await
+    }
+
+    // ----- tools/call ----------------------------------------------------------------
+
+    /// Hand one `tools/call` to the transport and wait for the outcome. The gateway never
+    /// sends it twice. On timeout, upstream cancel or shutdown a `notifications/cancelled`
+    /// goes to the child.
+    pub async fn send_call(
+        &self,
+        peer: &Peer<RoleClient>,
+        tool: &str,
+        args: Option<Map<String, Value>>,
+        deadline: Instant,
+        mut cancel: CancelFuture,
+        mut shutdown: watch::Receiver<bool>,
+        progress_out: Option<mpsc::UnboundedSender<ProgressMsg>>,
+    ) -> SendOutcome {
+        let mut params = CallToolRequestParams::new(tool.to_string());
+        if let Some(a) = args {
+            params = params.with_arguments(a);
+        }
+        let req = ClientRequest::CallToolRequest(Request::new(params));
+        // rmcp attaches its own progressToken to every request it sends.
+        let handle = match peer
+            .send_request_with_option(req, PeerRequestOptions::no_options())
+            .await
+        {
+            Ok(h) => h,
+            Err(e) => return SendOutcome::NotSent(e.to_string()),
+        };
+        let id = handle.id.clone();
+        let key = serde_json::to_string(&handle.progress_token).unwrap_or_default();
+        if let Some(tx) = progress_out {
+            self.progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), tx);
+        }
+        let fut = handle.await_response();
+        tokio::pin!(fut);
+        let outcome = tokio::select! {
+            r = &mut fut => classify(r),
+            _ = tokio::time::sleep_until(deadline) => SendOutcome::Timeout,
+            _ = &mut cancel => SendOutcome::Cancelled,
+            _ = async { let _ = shutdown.wait_for(|v| *v).await; } => SendOutcome::Aborted,
+        };
+        self.progress.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        if matches!(
+            outcome,
+            SendOutcome::Timeout | SendOutcome::Cancelled | SendOutcome::Aborted
+        ) {
+            let reason = match outcome {
+                SendOutcome::Timeout => "gateway timeout",
+                SendOutcome::Cancelled => "cancelled by the caller",
+                _ => "gateway shutting down",
+            };
+            let note = CancelledNotificationParam::new(Some(id), Some(reason.to_string()));
+            let _ = tokio::time::timeout(Duration::from_secs(2), peer.notify_cancelled(note)).await;
+        }
+        outcome
+    }
+}
+
+fn classify(r: Result<ServerResult, ServiceError>) -> SendOutcome {
+    match r {
+        Ok(ServerResult::CallToolResult(res)) => {
+            SendOutcome::Done(serde_json::to_value(&res).unwrap_or(Value::Null))
+        }
+        Ok(_) => SendOutcome::TransportError("unexpected response type to tools/call".into()),
+        Err(ServiceError::McpError(e)) => SendOutcome::ChildRpcError(e.to_string()),
+        Err(ServiceError::TransportClosed) => {
+            SendOutcome::TransportError("connection to the child closed".into())
+        }
+        Err(e) => SendOutcome::TransportError(e.to_string()),
+    }
+}
+
+/// Copy a stdio child's stderr into the profile log, line by line (lines are cut at 4 KiB).
+fn spawn_stderr_pump(mut stderr: tokio::process::ChildStderr, name: String, log: Arc<ProfileLog>) {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        let mut line: Vec<u8> = Vec::new();
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        if b == b'\n' {
+                            log.write("stderr", Some(&name), &String::from_utf8_lossy(&line));
+                            line.clear();
+                        } else if line.len() < 4096 {
+                            line.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        if !line.is_empty() {
+            log.write("stderr", Some(&name), &String::from_utf8_lossy(&line));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breaker_opens_after_threshold_and_half_opens() {
+        let now = Instant::now();
+        let mut b = Breaker::default();
+        let cd = Duration::from_secs(30);
+        assert!(b.check(now).is_ok());
+        b.on_failure(now, 3, cd, "boom 1");
+        b.on_failure(now, 3, cd, "boom 2");
+        assert!(b.check(now).is_ok(), "below threshold stays closed");
+        b.on_failure(now, 3, cd, "boom 3");
+        let err = b.check(now).unwrap_err();
+        assert!(err.contains("boom 3") && err.contains("3 failed"));
+        assert!(b.check(now + Duration::from_secs(10)).is_err());
+        // cooldown over: one more attempt is allowed; a failure re-opens at once
+        let later = now + Duration::from_secs(31);
+        assert!(b.check(later).is_ok());
+        b.on_failure(later, 3, cd, "boom 4");
+        assert!(b.check(later).is_err());
+        b.on_success();
+        assert!(b.check(later).is_ok());
+        assert_eq!(b.failures(), 0);
+    }
+
+    #[test]
+    fn detects_401_text() {
+        assert!(looks_like_401("Send message error HTTP 401 Unauthorized: x"));
+        assert!(!looks_like_401("HTTP 500"));
+    }
+}

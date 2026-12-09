@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -51,11 +51,71 @@ pub struct HeaderCommand {
 }
 
 /// A header value: a literal string or a command.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeaderValue {
     Literal(String),
     Command(HeaderCommand),
+}
+
+impl<'de> Deserialize<'de> for HeaderValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let v = serde_json::Value::deserialize(d)?;
+        match v {
+            serde_json::Value::String(s) => Ok(HeaderValue::Literal(s)),
+            serde_json::Value::Object(map) => {
+                if !map.contains_key("command") {
+                    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                    keys.sort_unstable();
+                    return Err(D::Error::custom(format!(
+                        "a header value object needs a \"command\" key (an argv array); found keys: {}",
+                        keys.join(", ")
+                    )));
+                }
+                let cmd: HeaderCommand = serde_json::from_value(serde_json::Value::Object(map))
+                    .map_err(|e| {
+                        D::Error::custom(format!(
+                            "invalid header command: {}",
+                            redact_serde_message(&e.to_string())
+                        ))
+                    })?;
+                Ok(HeaderValue::Command(cmd))
+            }
+            _ => Err(D::Error::custom(
+                "a header value must be a string or an object with a \"command\" argv array",
+            )),
+        }
+    }
+}
+
+/// Replace every double-quoted segment of a serde message with `"<redacted>"`, so a
+/// secret value that serde would echo back (`invalid type: string "..."`) never reaches
+/// an error message. Field names are backtick-quoted by serde and stay readable.
+pub fn redact_serde_message(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut in_quote = false;
+    let mut escaped = false;
+    for c in msg.chars() {
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
+                out.push_str("<redacted>\"");
+            }
+        } else {
+            out.push(c);
+            if c == '"' {
+                in_quote = true;
+            }
+        }
+    }
+    if in_quote {
+        out.push_str("<redacted>\"");
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -130,13 +190,36 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
 }
 
-/// True if the URL authority carries userinfo (`user[:pass]@host`).
-fn url_has_userinfo(url: &str) -> Option<bool> {
+/// The authority part of an http(s) URL (between the scheme and the first `/`, `?`, `#`).
+fn url_authority(url: &str) -> Option<&str> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    Some(rest[..end].contains('@'))
+    Some(&rest[..end])
+}
+
+/// True if the URL authority carries userinfo (`user[:pass]@host`).
+fn url_has_userinfo(url: &str) -> Option<bool> {
+    url_authority(url).map(|a| a.contains('@'))
+}
+
+/// The host of an http(s) URL, without port, userinfo, path or query. `None` if the URL
+/// has no http(s) scheme or the host is empty.
+pub fn url_host(url: &str) -> Option<&str> {
+    let auth = url_authority(url)?;
+    let auth = auth.rsplit('@').next().unwrap_or(auth);
+    let host = if auth.starts_with('[') {
+        let end = auth.find(']')?;
+        &auth[..end + 1]
+    } else {
+        auth.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() || host == "[]" {
+        None
+    } else {
+        Some(host)
+    }
 }
 
 impl Config {
@@ -182,6 +265,9 @@ fn validate_server(name: &str, s: &ServerConfig) -> Result<(), String> {
                 None => return Err("url must start with http:// or https://".into()),
                 Some(true) => return Err("url must not contain userinfo (user:password@)".into()),
                 Some(false) => {}
+            }
+            if url_host(url).is_none() {
+                return Err("url has an empty host".into());
             }
             if s.command.is_some() || !s.args.is_empty() || !s.env.is_empty() {
                 return Err("command, args and env are only valid for transport stdio".into());
@@ -293,7 +379,13 @@ fn euid() -> u32 {
 /// Open once, fstat the descriptor, enforce ownership and mode.
 fn open_checked(path: &Path) -> Result<(File, ChangeKey), ConfigError> {
     let p = path.display().to_string();
-    let file = File::open(path).map_err(|e| ConfigError::Io {
+    // O_NONBLOCK so that opening a FIFO or device fails fast (the fstat below rejects it)
+    // instead of blocking the gateway.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| ConfigError::Io {
         path: p.clone(),
         reason: e.kind().to_string(),
     })?;
@@ -354,7 +446,7 @@ pub fn parse_snapshot(
 ) -> Result<Snapshot, ConfigError> {
     let config: Config = serde_json::from_str(text).map_err(|e| ConfigError::Parse {
         path: path_for_errors.to_string(),
-        reason: e.to_string(),
+        reason: redact_serde_message(&e.to_string()),
     })?;
     config.validate()?;
     let profile = resolve_profile(&config, profile)?;
@@ -430,20 +522,34 @@ impl Reloader {
 
     /// Re-check the change key; on change parse and swap. On any error the old snapshot
     /// is kept and the error is returned.
+    ///
+    /// The key is compared under a short lock, the file is parsed outside the lock and the
+    /// swap happens after re-checking that nobody swapped in the meantime.
     pub fn reload_if_changed(&self) -> Result<Reload, ConfigError> {
-        let mut guard = self.lock();
-        let (file, key) = open_checked(&self.path)?;
-        if key == guard.key {
-            return Ok(Reload::Unchanged);
+        for _ in 0..3 {
+            let (file, key) = open_checked(&self.path)?;
+            let seen = self.lock().key;
+            if key == seen {
+                return Ok(Reload::Unchanged);
+            }
+            let snap = Arc::new(read_snapshot(
+                &self.path,
+                file,
+                key,
+                self.profile.as_deref(),
+            )?);
+            let mut guard = self.lock();
+            if guard.key == seen {
+                *guard = snap.clone();
+                return Ok(Reload::Reloaded(snap));
+            }
+            if guard.key == key {
+                // a concurrent reload already installed this very version
+                return Ok(Reload::Unchanged);
+            }
+            // someone installed another version while we parsed: look again
         }
-        let snap = Arc::new(read_snapshot(
-            &self.path,
-            file,
-            key,
-            self.profile.as_deref(),
-        )?);
-        *guard = snap.clone();
-        Ok(Reload::Reloaded(snap))
+        Ok(Reload::Unchanged)
     }
 }
 
