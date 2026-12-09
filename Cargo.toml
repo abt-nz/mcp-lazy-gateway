@@ -7,6 +7,11 @@ description = "Stdio MCP gateway that reaches child MCP servers on demand with a
 license = "MIT"
 repository = "https://github.com/abt-nz/mcp-lazy-gateway"
 readme = "README.md"
+homepage = "https://github.com/abt-nz/mcp-lazy-gateway"
+keywords = ["mcp", "gateway", "llm", "claude", "agents"]
+categories = ["command-line-utilities", "development-tools"]
+# Tests, fixtures and CI files are not part of the published crate.
+exclude = [".github/", "scripts/", "tests/", "examples/fake_stdio_child.rs", ".gitleaksignore", "rust-toolchain.toml"]
 
 [dependencies]
 anyhow = "=1.0.105"

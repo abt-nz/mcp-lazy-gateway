@@ -1,0 +1,225 @@
+name: Release
+
+# Tag rule (enforced by the `verify` job):
+#   v<X.Y.Z>-rc<N>  pre-release: binaries and a GitHub pre-release only, nothing is published.
+#   v<X.Y.Z>        final: binaries, a GitHub release and `cargo publish`.
+# The version in Cargo.toml is always the plain X.Y.Z (no `-rc.N` suffix in Cargo.toml): the
+# tag minus an optional `-rc<N>` must equal it, otherwise the workflow fails before building.
+#
+# This workflow runs on GitHub-hosted runners only. The self-hosted runner is for pull
+# request CI (ci.yml) and must never run tag or release jobs.
+
+on:
+  push:
+    tags: ["v*"]
+  # Build-only check of the release pipeline itself when it (or the manifest) changes.
+  # No release and no publish job runs for a pull request.
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  # Pinned tool versions of the cross build.
+  ZIGLANG_VERSION: "0.15.2"
+  CARGO_ZIGBUILD_VERSION: "0.24.1"
+
+jobs:
+  verify:
+    name: Verify tag and version
+    runs-on: ubuntu-24.04
+    outputs:
+      is_tag: ${{ steps.v.outputs.is_tag }}
+      final: ${{ steps.v.outputs.final }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - id: v
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" != "tag" ]; then
+            echo "is_tag=false" >>"$GITHUB_OUTPUT"
+            echo "final=false" >>"$GITHUB_OUTPUT"
+            echo "prerelease=false" >>"$GITHUB_OUTPUT"
+            echo "not a tag: build-only run"
+            exit 0
+          fi
+          re='^v([0-9]+\.[0-9]+\.[0-9]+)(-rc[0-9]+)?$'
+          if ! [[ "$REF_NAME" =~ $re ]]; then
+            echo "::error::tag '$REF_NAME' must look like vX.Y.Z or vX.Y.Z-rcN"
+            exit 1
+          fi
+          base="${BASH_REMATCH[1]}"
+          rc="${BASH_REMATCH[2]}"
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          if [ "$cargo_version" != "$base" ]; then
+            echo "::error::tag '$REF_NAME' needs Cargo.toml version '$base' (rc tags use the plain version, never -rc.N), found '$cargo_version'"
+            exit 1
+          fi
+          echo "is_tag=true" >>"$GITHUB_OUTPUT"
+          if [ -n "$rc" ]; then
+            echo "final=false" >>"$GITHUB_OUTPUT"
+            echo "prerelease=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "final=true" >>"$GITHUB_OUTPUT"
+            echo "prerelease=false" >>"$GITHUB_OUTPUT"
+          fi
+          echo "tag $REF_NAME matches Cargo.toml $cargo_version"
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            zig: true
+          - label: linux-aarch64
+            os: ubuntu-24.04
+            target: aarch64-unknown-linux-musl
+            zig: true
+          - label: macos-aarch64
+            os: macos-14
+            target: aarch64-apple-darwin
+            zig: false
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Toolchain and target
+        run: |
+          set -euo pipefail
+          # rust-toolchain.toml pins the channel; rustup installs it on first use.
+          rustc --version
+          rustup target add "${{ matrix.target }}"
+      - name: Install zig and cargo-zigbuild
+        if: matrix.zig
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user "ziglang==${ZIGLANG_VERSION}"
+          cargo install cargo-zigbuild --locked --version "${CARGO_ZIGBUILD_VERSION}"
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      - name: Build (zig, static musl)
+        if: matrix.zig
+        run: cargo zigbuild --release --locked --target "${{ matrix.target }}"
+      - name: Build (native)
+        if: ${{ !matrix.zig }}
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: No openssl / native-tls in the dependency tree
+        run: |
+          set -euo pipefail
+          if cargo tree --locked --target "${{ matrix.target }}" -e normal,build --prefix none \
+              | grep -E '^(openssl|openssl-sys|native-tls|hyper-tls) '; then
+            echo "::error::openssl or native-tls is in the dependency tree"
+            exit 1
+          fi
+      - name: Verify the binary
+        env:
+          BIN: target/${{ matrix.target }}/release/mcp-lazy-gateway
+        run: |
+          set -euo pipefail
+          file "$BIN"
+          case "${{ matrix.label }}" in
+            linux-*)
+              # static: no interpreter, no shared library dependency
+              file "$BIN" | grep -E 'statically linked|static-pie linked'
+              if readelf -d "$BIN" | grep -q '(NEEDED)'; then
+                echo "::error::the binary has dynamic library dependencies"
+                readelf -d "$BIN" | grep NEEDED
+                exit 1
+              fi
+              if readelf -l "$BIN" | grep -q 'Requesting program interpreter'; then
+                echo "::error::the binary requests a dynamic loader"
+                exit 1
+              fi
+              ;;
+            macos-*)
+              otool -L "$BIN"
+              if otool -L "$BIN" | tail -n +2 | grep -Ev '^\s+(/usr/lib/|/System/Library/)'; then
+                echo "::error::the binary links a non-system library"
+                exit 1
+              fi
+              ;;
+          esac
+          case "${{ matrix.label }}" in
+            linux-x86_64 | macos-aarch64) "$BIN" --version ;;
+          esac
+      - name: Package
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('pr-{0}', github.run_id) }}
+        run: |
+          set -euo pipefail
+          name="mcp-lazy-gateway-${TAG}-${{ matrix.label }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/mcp-lazy-gateway" LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" >"$name.tar.gz.sha256")
+          rm -rf "dist/$name"
+          ls -l dist
+          cat "dist/$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: GitHub release
+    needs: [verify, build]
+    if: needs.verify.outputs.is_tag == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd dist
+          cat ./*.sha256 | sort -k2 >SHA256SUMS
+          cat SHA256SUMS
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$TAG" --generate-notes "${flags[@]}" \
+            ./*.tar.gz ./*.sha256 SHA256SUMS
+
+  publish:
+    name: Publish to crates.io
+    needs: [verify, build]
+    # Final tags only (no -rc). The `crates-io` environment holds the required reviewers
+    # and the CARGO_REGISTRY_TOKEN secret; both are configured by the repository operator.
+    if: needs.verify.outputs.final == 'true'
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked

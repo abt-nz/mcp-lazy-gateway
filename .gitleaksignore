@@ -1,2 +1,0 @@
-# Test canaries in branch history (fixtures, not secrets).
-cca2b73d5e4b9d7f74b69a844f438bb436f10d93:tests/pr3_independent.rs:generic-api-key:607

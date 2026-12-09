@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::child::{ChildSlot, ConnSpec, Deps, InflightGuard};
-use crate::config::{ChangeKey, Snapshot};
+use crate::config::Snapshot;
 
 #[derive(Default)]
 struct Inner {
     slots: HashMap<String, Arc<ChildSlot>>,
-    /// Key of the snapshot the registry was last synced to.
-    current: Option<ChangeKey>,
+    /// The snapshot the registry was last synced to.
+    current: Option<Arc<Snapshot>>,
 }
 
 pub struct Registry {
@@ -43,9 +43,15 @@ impl Registry {
 
     /// Retire slots whose server vanished from the snapshot or whose connection spec changed.
     /// A policy-only change keeps the slot (and its connection and caches).
-    pub fn sync(&self, snap: &Snapshot) {
+    ///
+    /// `still_current` is evaluated under the registry lock: a snapshot that is no longer the
+    /// reloader's current one is ignored (a slower caller must not roll the registry back).
+    pub fn sync(&self, snap: &Arc<Snapshot>, still_current: impl FnOnce() -> bool) {
         let mut g = self.lock();
-        g.current = Some(snap.key);
+        if !still_current() {
+            return;
+        }
+        g.current = Some(snap.clone());
         let stale: Vec<String> = g
             .slots
             .iter()
@@ -66,12 +72,20 @@ impl Registry {
     pub fn acquire(&self, snap: &Snapshot, name: &str) -> Option<(Arc<ChildSlot>, InflightGuard)> {
         let cfg = snap.server(name)?;
         let mut g = self.lock();
-        let is_current = g.current.is_none_or(|k| k == snap.key);
         let spec = ConnSpec::from_config(cfg);
+        let is_current = g.current.as_ref().is_none_or(|c| c.key == snap.key);
+        // An older snapshot whose connection spec for this server equals the current one's
+        // may share (and create) the registered slot: nothing would be retired wrongly.
+        let same_as_current = g
+            .current
+            .as_ref()
+            .and_then(|c| c.server(name))
+            .is_some_and(|c| ConnSpec::from_config(c) == spec);
+        let may_register = is_current || same_as_current;
         let reuse = g.slots.get(name).filter(|s| s.spec == spec).cloned();
         let slot = match reuse {
             Some(s) => s,
-            None if !is_current => {
+            None if !may_register => {
                 // An older snapshot: do not touch the registered (newer) generation. The
                 // call gets a private slot that closes when it ends.
                 let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
@@ -121,11 +135,11 @@ impl Registry {
 mod tests {
     use super::*;
     use crate::child::Knobs;
-    use crate::config::parse_snapshot;
+    use crate::config::{parse_snapshot, ChangeKey};
     use crate::log::ProfileLog;
     use crate::scrub::Scrubber;
 
-    fn snap(url: &str, inode: u64) -> Snapshot {
+    fn snap(url: &str, inode: u64) -> Arc<Snapshot> {
         let text =
             format!(r#"{{"servers":{{"a":{{"transport":"http","url":"{url}","allow":["x"]}}}}}}"#);
         let key = ChangeKey {
@@ -133,7 +147,7 @@ mod tests {
             size: 0,
             inode,
         };
-        parse_snapshot(&text, None, key, "test").unwrap()
+        Arc::new(parse_snapshot(&text, None, key, "test").unwrap())
     }
 
     fn registry() -> Registry {
@@ -151,10 +165,10 @@ mod tests {
         let reg = registry();
         let old = snap("https://one.example.com/mcp", 1);
         let new = snap("https://two.example.com/mcp", 2);
-        reg.sync(&old);
+        reg.sync(&old, || true);
         let (s_old, g_old) = reg.acquire(&old, "a").unwrap();
         // a reload swaps in the new snapshot: the old slot is retired, a new one is made
-        reg.sync(&new);
+        reg.sync(&new, || true);
         let (s_new, _g_new) = reg.acquire(&new, "a").unwrap();
         assert_ne!(s_old.generation(), s_new.generation());
         // a straggler on the old snapshot must not replace or retire the new slot
@@ -165,5 +179,32 @@ mod tests {
         // and the private slot of the straggler is retired from the start
         assert!(s_late.is_retired());
         drop(g_old);
+    }
+
+    #[tokio::test]
+    async fn stale_sync_is_ignored() {
+        let reg = registry();
+        let old = snap("https://one.example.com/mcp", 1);
+        let new = snap("https://two.example.com/mcp", 2);
+        reg.sync(&new, || true);
+        let (s_new, _g) = reg.acquire(&new, "a").unwrap();
+        // a slow caller still holding the old snapshot syncs late: ignored
+        reg.sync(&old, || false);
+        assert_eq!(reg.peek("a").unwrap().generation(), s_new.generation());
+        assert!(!s_new.is_retired());
+    }
+
+    #[tokio::test]
+    async fn older_snapshot_with_equal_spec_shares_the_slot() {
+        let reg = registry();
+        // same url, only the inode (change key) differs: the spec is equal
+        let old = snap("https://one.example.com/mcp", 1);
+        let new = snap("https://one.example.com/mcp", 2);
+        reg.sync(&new, || true);
+        // no slot yet: the straggler on the older snapshot creates the shared one
+        let (s_late, _g1) = reg.acquire(&old, "a").unwrap();
+        assert!(!s_late.is_retired());
+        let (s_new, _g2) = reg.acquire(&new, "a").unwrap();
+        assert_eq!(s_late.generation(), s_new.generation());
     }
 }
