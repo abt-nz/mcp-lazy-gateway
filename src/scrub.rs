@@ -213,7 +213,10 @@ mod tests {
     fn reqwest_url_suffix_hidden() {
         let s = Scrubber::new();
         let out = s.scrub("error sending request for url (https://example.com/mcp?key=SECRET1)");
-        assert!(!out.contains("SECRET1") && !out.contains("example.com"), "{out}");
+        assert!(
+            !out.contains("SECRET1") && !out.contains("example.com"),
+            "{out}"
+        );
     }
 
     #[test]

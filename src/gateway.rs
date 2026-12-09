@@ -579,8 +579,9 @@ impl Gateway {
     ) -> (Outcome, Value) {
         let server = a.server.as_str();
         let mut shutdown = self.shutdown_tx.subscribe();
-        let interrupted_e =
-            || GwError::gateway("not sent: cancelled by the caller or the gateway is shutting down");
+        let interrupted_e = || {
+            GwError::gateway("not sent: cancelled by the caller or the gateway is shutting down")
+        };
         let timeout_s = Self::timeout_for(cfg, &a.tool);
         let deadline = t0 + Duration::from_secs(timeout_s);
         let not_sent = |this: &Self, e: &GwError| {
