@@ -880,23 +880,25 @@ async fn registry_old_snapshot_call_does_not_retire_the_new_generation() {
     let snap = |url: &str, inode: u64| {
         let text =
             format!(r#"{{"servers":{{"a":{{"transport":"http","url":"{url}","allow":["x"]}}}}}}"#);
-        parse_snapshot(
-            &text,
-            None,
-            ChangeKey {
-                mtime_ns: 0,
-                size: 0,
-                inode,
-            },
-            "t",
+        std::sync::Arc::new(
+            parse_snapshot(
+                &text,
+                None,
+                ChangeKey {
+                    mtime_ns: 0,
+                    size: 0,
+                    inode,
+                },
+                "t",
+            )
+            .unwrap(),
         )
-        .unwrap()
     };
     let old = snap("https://one.example.com/mcp", 1);
     let new = snap("https://two.example.com/mcp", 2);
-    reg.sync(&old);
+    reg.sync(&old, || true);
     let (s_old, _g_old) = reg.acquire(&old, "a").unwrap();
-    reg.sync(&new);
+    reg.sync(&new, || true);
     let (s_new, _g_new) = reg.acquire(&new, "a").unwrap();
     assert!(s_old.is_retired());
     assert!(!s_new.is_retired());

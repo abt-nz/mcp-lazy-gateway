@@ -693,7 +693,9 @@ impl Gateway {
             }
             "audit" => {
                 let sel = match state_dir {
-                    Some(d) => logview::read_audit(d, snap.profile.as_deref(), &filter, &|s| self.sc(s)),
+                    Some(d) => {
+                        logview::read_audit(d, snap.profile.as_deref(), &filter, &|s| self.sc(s))
+                    }
                     None => logview::Selection::default(),
                 };
                 (

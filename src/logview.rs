@@ -258,7 +258,9 @@ mod tests {
     }
 
     fn genesis(profile: &str) -> String {
-        format!(r#"{{"seq":0,"ts":"2026-01-01T00:00:00.000Z","kind":"genesis","data":{{"profile":"{profile}"}}}}"#)
+        format!(
+            r#"{{"seq":0,"ts":"2026-01-01T00:00:00.000Z","kind":"genesis","data":{{"profile":"{profile}"}}}}"#
+        )
     }
 
     fn rec(seq: u64, ts: &str) -> String {
@@ -304,7 +306,11 @@ mod tests {
         // one old file of profile "mine", then more than the limit of newer files of another profile
         std::fs::write(
             d.join("audit-20200101T000000Z-1.jsonl"),
-            format!("{}\n{}\n", genesis("mine"), rec(1, "2020-01-01T00:00:01.000Z")),
+            format!(
+                "{}\n{}\n",
+                genesis("mine"),
+                rec(1, "2020-01-01T00:00:01.000Z")
+            ),
         )
         .unwrap();
         for i in 0..(MAX_AUDIT_FILES + 5) {
@@ -350,7 +356,11 @@ mod tests {
             },
             &id,
         );
-        let seqs: Vec<u64> = sel.entries.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+        let seqs: Vec<u64> = sel
+            .entries
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect();
         assert_eq!(seqs, vec![0, 1, 2, 3]);
         let _ = std::fs::remove_dir_all(d);
     }
