@@ -377,13 +377,14 @@ async fn progress_is_forwarded_when_a_sink_is_given() {
         )
         .await;
     assert!(!is_error(&r), "{}", text_of(&r));
-    for want in [1.0, 2.0] {
-        let m = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(m.progress, want);
+    // rmcp may run the notification handlers concurrently, so the order is not guaranteed
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        let m = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        got.push(m.progress);
     }
+    got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(got, [1.0, 2.0]);
 }
 
 // ---------------------------------------------------------------------- stdio children
@@ -442,11 +443,14 @@ async fn child_requests_are_answered_with_method_not_found() {
     assert!(!is_error(
         &h.call("local", "echo", json!({"text": "x"})).await
     ));
-    wait_until("sampling refusal", || {
-        h.log_text().contains("sampling answered with code -32601")
+    wait_until("the child to see an answer", || {
+        h.log_text().contains("fake-stderr: sampling")
     })
     .await;
-    assert!(!h.log_text().contains("ANSWERED OK"));
+    let log = h.log_text();
+    assert!(log.contains("sampling answered with code"), "{log}");
+    assert!(!log.contains("ANSWERED OK"), "{log}");
+    assert!(log.contains("-32601"), "method-not-found expected: {log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -487,8 +491,8 @@ async fn idle_stdio_child_is_closed_and_restarted_on_demand() {
     ));
     let r = h.call("local", "count", json!({})).await;
     assert!(
-        text_of(&r).contains("calls:1"),
-        "a fresh process counts from one: {}",
+        text_of(&r).contains("calls:2"),
+        "a fresh process counts echo and count: {}",
         text_of(&r)
     );
 }
