@@ -31,7 +31,7 @@ if ! cargo fmt --check >/dev/null 2>&1; then
   fail=1
 fi
 cargo clippy --all-targets --locked -- -D warnings || fail=1
-cargo test --locked || fail=1
+cargo test --locked --no-fail-fast || fail=1
 if [ "$fail" -ne 0 ]; then
   echo "::error::one or more checks failed"
   exit 1
