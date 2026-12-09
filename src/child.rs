@@ -194,6 +194,9 @@ impl ProgressRouter {
 
 type ProgressMap = Mutex<ProgressRouter>;
 
+/// How long a finished call's progress route stays registered for late notifications.
+const PROGRESS_GRACE: Duration = Duration::from_millis(500);
+
 /// The gateway advertises no client capabilities. Anything a child asks of us is answered
 /// with method-not-found; its log notifications go to the profile log.
 #[derive(Clone)]
@@ -820,6 +823,7 @@ impl ChildSlot {
         };
         let id = handle.id.clone();
         let key = serde_json::to_string(&handle.progress_token).unwrap_or_default();
+        let has_sink = progress_out.is_some();
         if let Some(tx) = progress_out {
             self.progress
                 .lock()
@@ -834,10 +838,18 @@ impl ChildSlot {
             _ = &mut cancel => SendOutcome::Cancelled,
             _ = async { let _ = shutdown.wait_for(|v| *v).await; } => SendOutcome::Aborted,
         };
-        self.progress
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .unregister(&key);
+        // rmcp runs notification handlers in their own tasks, so progress sent just before
+        // the response may still be in flight: keep the route for a short grace period.
+        if has_sink {
+            let router = self.progress.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(PROGRESS_GRACE).await;
+                router
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unregister(&key);
+            });
+        }
         if matches!(
             outcome,
             SendOutcome::Timeout | SendOutcome::Cancelled | SendOutcome::Aborted
