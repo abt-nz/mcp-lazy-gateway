@@ -140,11 +140,16 @@ pub fn json_of(reply: &Value) -> Value {
 
 /// Path of the fake stdio child (an example binary built by `cargo test`).
 pub fn fake_stdio_path() -> String {
+    // The build layout varies (separate build-dir): look next to every ancestor of the
+    // test executable.
     let exe = std::env::current_exe().unwrap();
-    let debug_dir = exe.parent().unwrap().parent().unwrap();
-    let p = debug_dir.join("examples").join("fake_stdio_child");
-    assert!(p.exists(), "missing {}", p.display());
-    p.display().to_string()
+    for dir in exe.ancestors().skip(1) {
+        let p = dir.join("examples").join("fake_stdio_child");
+        if p.is_file() {
+            return p.display().to_string();
+        }
+    }
+    panic!("fake_stdio_child example not found near {}", exe.display());
 }
 
 fn with_extra(mut v: Value, extra: &Value) -> Value {

@@ -115,9 +115,11 @@ fn main() {
                             .cloned()
                             .unwrap_or(Value::Null);
                         for i in 1..=2 {
-                            send(&json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                            send(
+                                &json!({"jsonrpc": "2.0", "method": "notifications/progress",
                                 "params": {"progressToken": token, "progress": i, "total": 2,
-                                           "message": format!("step {i}")}}));
+                                           "message": format!("step {i}")}}),
+                            );
                         }
                         reply(json!({"content": [{"type": "text", "text": "progress done"}]}));
                     }
@@ -128,7 +130,9 @@ fn main() {
                     "bump" => {
                         late = true;
                         reply(json!({"content": [{"type": "text", "text": "bumped"}]}));
-                        send(&json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+                        );
                     }
                     _ => {
                         if let Some(id) = &id {
@@ -140,8 +144,10 @@ fn main() {
             }
             "notifications/initialized" => {
                 // A child that asks things of the client: it must be refused.
-                send(&json!({"jsonrpc": "2.0", "id": 9001, "method": "sampling/createMessage",
-                    "params": {"messages": [], "maxTokens": 1}}));
+                send(
+                    &json!({"jsonrpc": "2.0", "id": 9001, "method": "sampling/createMessage",
+                    "params": {"messages": [], "maxTokens": 1}}),
+                );
                 send(&json!({"jsonrpc": "2.0", "method": "notifications/message",
                     "params": {"level": "info", "logger": "fake", "data": "fake child log line"}}));
             }

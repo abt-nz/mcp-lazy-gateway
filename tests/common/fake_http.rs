@@ -146,12 +146,7 @@ async fn read_request(sock: &mut TcpStream) -> Option<Req> {
     })
 }
 
-async fn respond(
-    sock: &mut TcpStream,
-    status: u16,
-    extra: &[(&str, String)],
-    body: Option<Value>,
-) {
+async fn respond(sock: &mut TcpStream, status: u16, extra: &[(&str, String)], body: Option<Value>) {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -187,7 +182,9 @@ fn tools(late: bool) -> Value {
          "inputSchema": {"type": "object"}}
     ]);
     if late {
-        v.as_array_mut().unwrap().push(json!({"name": "late", "description": "Appears later",
+        v.as_array_mut()
+            .unwrap()
+            .push(json!({"name": "late", "description": "Appears later",
             "inputSchema": {"type": "object"}}));
     }
     v
@@ -205,7 +202,11 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
     let auth = req.headers.get("authorization").cloned();
     let expected = state.expect_auth.lock().unwrap().clone();
     let msg: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-    let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+    let method = msg
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if method == "initialize" {
         state.inits.fetch_add(1, Ordering::SeqCst);
         state
@@ -237,10 +238,24 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
                 "serverInfo": {"name": "fake-http-child", "version": "0.0.1"},
                 "instructions": "fake http child instructions"
             }));
-            respond(&mut sock, 200, &[("Mcp-Session-Id", format!("sess-{n}"))], Some(body)).await;
+            respond(
+                &mut sock,
+                200,
+                &[("Mcp-Session-Id", format!("sess-{n}"))],
+                Some(body),
+            )
+            .await;
         }
         "tools/list" => {
-            respond(&mut sock, 200, &[], Some(rpc(json!({"tools": tools(state.late_tool.load(Ordering::SeqCst))})))).await;
+            respond(
+                &mut sock,
+                200,
+                &[],
+                Some(rpc(
+                    json!({"tools": tools(state.late_tool.load(Ordering::SeqCst))}),
+                )),
+            )
+            .await;
         }
         "tools/call" => {
             state.received.fetch_add(1, Ordering::SeqCst);

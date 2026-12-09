@@ -8,7 +8,7 @@
 
 #![allow(deprecated)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -153,7 +153,46 @@ pub struct ProgressMsg {
     pub message: Option<String>,
 }
 
-type ProgressMap = Mutex<HashMap<String, mpsc::UnboundedSender<ProgressMsg>>>;
+/// Routes child progress notifications to the call that owns the token. A notification
+/// can arrive before the call registered its sink (the token is only known after the
+/// request is queued), so unmatched ones are kept briefly and handed over on registration.
+#[derive(Default)]
+struct ProgressRouter {
+    sinks: HashMap<String, mpsc::UnboundedSender<ProgressMsg>>,
+    pending: VecDeque<(String, ProgressMsg)>,
+}
+
+impl ProgressRouter {
+    fn deliver(&mut self, key: String, msg: ProgressMsg) {
+        if let Some(tx) = self.sinks.get(&key) {
+            let _ = tx.send(msg);
+        } else {
+            if self.pending.len() >= 64 {
+                self.pending.pop_front();
+            }
+            self.pending.push_back((key, msg));
+        }
+    }
+
+    fn register(&mut self, key: String, tx: mpsc::UnboundedSender<ProgressMsg>) {
+        let mut rest = VecDeque::new();
+        for (k, m) in self.pending.drain(..) {
+            if k == key {
+                let _ = tx.send(m);
+            } else {
+                rest.push_back((k, m));
+            }
+        }
+        self.pending = rest;
+        self.sinks.insert(key, tx);
+    }
+
+    fn unregister(&mut self, key: &str) {
+        self.sinks.remove(key);
+    }
+}
+
+type ProgressMap = Mutex<ProgressRouter>;
 
 /// The gateway advertises no client capabilities. Anything a child asks of us is answered
 /// with method-not-found; its log notifications go to the profile log.
@@ -222,19 +261,17 @@ impl ClientHandler for ChildHandler {
         _context: NotificationContext<RoleClient>,
     ) {
         let key = serde_json::to_string(&params.progress_token).unwrap_or_default();
-        let sink = self
-            .progress
+        self.progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned();
-        if let Some(tx) = sink {
-            let _ = tx.send(ProgressMsg {
-                progress: params.progress,
-                total: params.total,
-                message: params.message,
-            });
-        }
+            .deliver(
+                key,
+                ProgressMsg {
+                    progress: params.progress,
+                    total: params.total,
+                    message: params.message,
+                },
+            );
     }
 
     async fn on_logging_message(
@@ -365,7 +402,7 @@ impl ChildSlot {
             last_error: Mutex::new(None),
             instructions: Mutex::new(None),
             resolver,
-            progress: Arc::new(Mutex::new(HashMap::new())),
+            progress: Arc::new(Mutex::new(ProgressRouter::default())),
             retired: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
             last_used: Mutex::new(Instant::now()),
@@ -787,7 +824,7 @@ impl ChildSlot {
             self.progress
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key.clone(), tx);
+                .register(key.clone(), tx);
         }
         let fut = handle.await_response();
         tokio::pin!(fut);

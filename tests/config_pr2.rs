@@ -35,8 +35,14 @@ fn empty_url_host_is_rejected() {
 
 #[test]
 fn url_host_extraction() {
-    assert_eq!(config::url_host("https://example.com/x?y=1"), Some("example.com"));
-    assert_eq!(config::url_host("http://example.com:8080"), Some("example.com"));
+    assert_eq!(
+        config::url_host("https://example.com/x?y=1"),
+        Some("example.com")
+    );
+    assert_eq!(
+        config::url_host("http://example.com:8080"),
+        Some("example.com")
+    );
     assert_eq!(config::url_host("http://[::1]:80/x"), Some("[::1]"));
     assert_eq!(config::url_host("ftp://example.com"), None);
     assert_eq!(config::url_host("https://:1/"), None);
@@ -61,11 +67,19 @@ fn misspelled_header_command_key_gets_a_clear_error() {
 fn parse_errors_never_echo_values_from_the_file() {
     let secret = "SECRET-VALUE-DO-NOT-ECHO";
     let cases = [
-        format!(r#"{{"servers":{{"a":{{"transport":"http","url":"https://example.com","allow":"{secret}"}}}}}}"#),
-        format!(r#"{{"servers":{{"a":{{"transport":"http","url":"https://example.com","timeout_s":"{secret}"}}}}}}"#),
+        format!(
+            r#"{{"servers":{{"a":{{"transport":"http","url":"https://example.com","allow":"{secret}"}}}}}}"#
+        ),
+        format!(
+            r#"{{"servers":{{"a":{{"transport":"http","url":"https://example.com","timeout_s":"{secret}"}}}}}}"#
+        ),
         format!(r#"{{"servers":{{"a":{{"transport":"{secret}"}}}}}}"#),
-        format!(r#"{{"servers":{{"a":{{"transport":"http","url":"https://example.com","headers":{{"X":{{"command":"{secret}"}}}}}}}}}}"#),
-        format!(r#"{{"servers":{{"a":{{"transport":"http","url":"https://example.com","prod":"{secret}"}}}}}}"#),
+        format!(
+            r#"{{"servers":{{"a":{{"transport":"http","url":"https://example.com","headers":{{"X":{{"command":"{secret}"}}}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"servers":{{"a":{{"transport":"http","url":"https://example.com","prod":"{secret}"}}}}}}"#
+        ),
     ];
     for c in cases {
         let e = parse(&c).unwrap_err().to_string();
@@ -79,8 +93,14 @@ fn redaction_helper() {
         config::redact_serde_message(r#"invalid type: string "abc", expected a sequence"#),
         r#"invalid type: string "<redacted>", expected a sequence"#
     );
-    assert_eq!(config::redact_serde_message("unknown field `x`"), "unknown field `x`");
-    assert_eq!(config::redact_serde_message(r#"a "b\"c" d"#), r#"a "<redacted>" d"#);
+    assert_eq!(
+        config::redact_serde_message("unknown field `x`"),
+        "unknown field `x`"
+    );
+    assert_eq!(
+        config::redact_serde_message(r#"a "b\"c" d"#),
+        r#"a "<redacted>" d"#
+    );
 }
 
 #[test]

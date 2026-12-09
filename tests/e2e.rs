@@ -39,7 +39,9 @@ async fn four_tools_mcp_log_stub_and_end_to_end_call() {
         .call_tool(CallToolRequestParams::new("mcp_log"))
         .await
         .unwrap();
-    assert!(serde_json::to_string(&r).unwrap().contains("not implemented yet"));
+    assert!(serde_json::to_string(&r)
+        .unwrap()
+        .contains("not implemented yet"));
 
     let r = client
         .peer()
@@ -47,18 +49,30 @@ async fn four_tools_mcp_log_stub_and_end_to_end_call() {
         .await
         .unwrap();
     let text = serde_json::to_string(&r).unwrap();
-    assert!(text.contains("Example stdio child") && text.contains("not yet connected"), "{text}");
+    assert!(
+        text.contains("Example stdio child") && text.contains("not yet connected"),
+        "{text}"
+    );
 
     let args = json!({"server": "local", "tool": "echo", "args": {"text": "over mcp"}});
     let r = client
         .peer()
-        .call_tool(CallToolRequestParams::new("mcp_call").with_arguments(args.as_object().unwrap().clone()))
+        .call_tool(
+            CallToolRequestParams::new("mcp_call")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
         .await
         .unwrap();
     let v = serde_json::to_value(&r).unwrap();
     assert_eq!(v["structuredContent"]["text"], "over mcp");
-    assert!(v["content"][0]["text"].as_str().unwrap().contains("untrusted output of server \"local\""));
-    assert!(v["content"][1]["text"].as_str().unwrap().contains("echo:over mcp"));
+    assert!(v["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("untrusted output of server \"local\""));
+    assert!(v["content"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("echo:over mcp"));
     assert!(v["_meta"]["mcp-lazy-gateway"]["nonce"].is_string());
 
     let _ = client.cancel().await;
