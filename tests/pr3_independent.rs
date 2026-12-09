@@ -43,7 +43,6 @@ struct Env {
     state: PathBuf,
     audit: Arc<FileAudit>,
     config_hash: String,
-    profile: Option<String>,
 }
 
 /// A gateway with a real audit file. `audit_name` None = the real per-process name.
@@ -82,7 +81,6 @@ fn start(
         state,
         audit,
         config_hash,
-        profile: profile.map(str::to_string),
     }
 }
 
@@ -917,7 +915,7 @@ const HCANARY: &str = "CANARYIMPORT-HDR-3341";
 const QCANARY: &str = "CANARYIMPORT-QRY-8870";
 
 struct Imp {
-    root: TmpDir,
+    _root: TmpDir,
     project: PathBuf,
     claude: PathBuf,
     cfg: PathBuf,
@@ -967,7 +965,7 @@ fn imp(extra_top: Value) -> Imp {
     .unwrap();
     let cfg = root.path("cfgdir/servers.json");
     Imp {
-        root,
+        _root: root,
         project,
         claude,
         cfg,
@@ -1180,7 +1178,12 @@ fn import_never_prints_secrets_on_any_path() {
     let i = imp(json!({}));
     i.seed(seeded());
     let mut all = String::new();
-    for names in [vec!["alpha"], vec!["alpha", "withvar"], vec!["alpha", "localstdio"], vec!["alpha"]] {
+    for names in [
+        vec!["alpha"],
+        vec!["alpha", "withvar"],
+        vec!["alpha", "localstdio"],
+        vec!["alpha"],
+    ] {
         all += &out_text(&i.run(&names, false));
     }
     all += &out_text(&i.run(&["alpha"], true));
