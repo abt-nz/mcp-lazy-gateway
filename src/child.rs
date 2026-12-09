@@ -186,7 +186,11 @@ impl ClientHandler for ChildHandler {
         _params: CreateMessageRequestParams,
         _context: RequestContext<RoleClient>,
     ) -> Result<CreateMessageResult, McpError> {
-        self.log.write("warn", Some(&self.name), "child asked for sampling; refused");
+        self.log.write(
+            "warn",
+            Some(&self.name),
+            "child asked for sampling; refused",
+        );
         Err(not_found("sampling/createMessage"))
     }
 
@@ -194,7 +198,8 @@ impl ClientHandler for ChildHandler {
         &self,
         _context: RequestContext<RoleClient>,
     ) -> Result<ListRootsResult, McpError> {
-        self.log.write("warn", Some(&self.name), "child asked for roots; refused");
+        self.log
+            .write("warn", Some(&self.name), "child asked for roots; refused");
         Err(not_found("roots/list"))
     }
 
@@ -203,7 +208,11 @@ impl ClientHandler for ChildHandler {
         _request: ElicitRequestParams,
         _context: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, McpError> {
-        self.log.write("warn", Some(&self.name), "child asked for elicitation; refused");
+        self.log.write(
+            "warn",
+            Some(&self.name),
+            "child asked for elicitation; refused",
+        );
         Err(not_found("elicitation/create"))
     }
 
@@ -275,7 +284,9 @@ fn looks_like_401(s: &str) -> bool {
 }
 
 /// Environment variables a stdio child gets besides the explicitly configured ones.
-const BASELINE_ENV: [&str; 7] = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME"];
+const BASELINE_ENV: [&str; 7] = [
+    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME",
+];
 
 /// A call outcome as seen at the transport level.
 #[derive(Debug)]
@@ -321,7 +332,11 @@ pub struct InflightGuard {
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        *self.slot.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        *self
+            .slot
+            .last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
         let left = self.slot.inflight.fetch_sub(1, Ordering::SeqCst) - 1;
         if left == 0 && self.slot.retired.load(Ordering::SeqCst) {
             self.slot.spawn_close();
@@ -454,7 +469,10 @@ impl ChildSlot {
     }
 
     pub fn failures(&self) -> u32 {
-        self.breaker.lock().unwrap_or_else(|e| e.into_inner()).failures()
+        self.breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failures()
     }
 
     fn sanitize(&self, msg: &str) -> String {
@@ -465,7 +483,10 @@ impl ChildSlot {
     // ----- connect -------------------------------------------------------------------
 
     /// A live peer, connecting first if needed. Never forces a connect for state queries.
-    pub async fn ensure_connected(&self, connect_timeout: Duration) -> Result<Peer<RoleClient>, GwError> {
+    pub async fn ensure_connected(
+        &self,
+        connect_timeout: Duration,
+    ) -> Result<Peer<RoleClient>, GwError> {
         let mut guard = self.conn.lock().await;
         if let Some(c) = guard.as_ref() {
             if !c.peer.is_transport_closed() {
@@ -479,7 +500,12 @@ impl ChildSlot {
         self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
 
         let now = Instant::now();
-        if let Err(reason) = self.breaker.lock().unwrap_or_else(|e| e.into_inner()).check(now) {
+        if let Err(reason) = self
+            .breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check(now)
+        {
             return Err(GwError::transport_not_sent(format!(
                 "{reason}; see mcp_log(server=\"{}\")",
                 self.name
@@ -487,7 +513,10 @@ impl ChildSlot {
         }
         match self.connect_with_retry(connect_timeout).await {
             Ok(conn) => {
-                self.breaker.lock().unwrap_or_else(|e| e.into_inner()).on_success();
+                self.breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_success();
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let info = conn.peer.peer_info();
                 *self.instructions.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -500,13 +529,18 @@ impl ChildSlot {
             Err(ConnectFailure::Gateway(e)) => Err(e),
             Err(ConnectFailure::Auth(m)) | Err(ConnectFailure::Other(m)) => {
                 let m = self.sanitize(&m);
-                self.deps.log.write("error", Some(&self.name), &format!("connect failed: {m}"));
-                self.breaker.lock().unwrap_or_else(|e| e.into_inner()).on_failure(
-                    Instant::now(),
-                    self.deps.knobs.breaker_threshold,
-                    self.deps.knobs.breaker_cooldown,
-                    &m,
-                );
+                self.deps
+                    .log
+                    .write("error", Some(&self.name), &format!("connect failed: {m}"));
+                self.breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_failure(
+                        Instant::now(),
+                        self.deps.knobs.breaker_threshold,
+                        self.deps.knobs.breaker_cooldown,
+                        &m,
+                    );
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.clone());
                 Err(GwError::transport_not_sent(format!(
                     "cannot connect (call not sent): {m}; see mcp_log(server=\"{}\")",
@@ -526,7 +560,9 @@ impl ChildSlot {
                 self.deps.log.write(
                     "warn",
                     Some(&self.name),
-                    &format!("401 at connect ({first}); re-resolving header commands and retrying once"),
+                    &format!(
+                        "401 at connect ({first}); re-resolving header commands and retrying once"
+                    ),
                 );
                 self.resolver.invalidate().await;
                 self.connect_once(timeout).await
@@ -553,7 +589,11 @@ impl ChildSlot {
 
     async fn connect_http(&self, timeout: Duration) -> Result<Conn, ConnectFailure> {
         let url = self.spec.url.clone().unwrap_or_default();
-        let headers = self.resolver.resolve().await.map_err(ConnectFailure::Gateway)?;
+        let headers = self
+            .resolver
+            .resolve()
+            .await
+            .map_err(ConnectFailure::Gateway)?;
         let mut map: HashMap<HeaderName, HttpHeaderValue> = HashMap::new();
         for (n, v) in headers {
             let name = HeaderName::from_bytes(n.as_bytes()).map_err(|_| {
@@ -636,7 +676,11 @@ impl ChildSlot {
     // ----- tools/list ----------------------------------------------------------------
 
     /// Fetch the full tool list (all pages) and install it as the cache.
-    pub async fn fetch_tools(&self, peer: &Peer<RoleClient>, deadline: Instant) -> Result<Arc<Vec<Value>>, GwError> {
+    pub async fn fetch_tools(
+        &self,
+        peer: &Peer<RoleClient>,
+        deadline: Instant,
+    ) -> Result<Arc<Vec<Value>>, GwError> {
         // Clear the flag first: a list_changed arriving during the fetch keeps it set.
         self.tools_dirty.store(false, Ordering::SeqCst);
         let mut all: Vec<Value> = Vec::new();
@@ -662,7 +706,9 @@ impl ChildSlot {
                 Ok(Ok(r)) => r,
             };
             let ServerResult::ListToolsResult(list) = res else {
-                return Err(GwError::transport_not_sent("tools/list: unexpected response type"));
+                return Err(GwError::transport_not_sent(
+                    "tools/list: unexpected response type",
+                ));
             };
             let v = serde_json::to_value(&list).unwrap_or(Value::Null);
             if let Some(tools) = v.get("tools").and_then(Value::as_array) {
@@ -688,17 +734,21 @@ impl ChildSlot {
     }
 
     /// Connect (if needed) and fetch the tool list; used by `refresh=true` and first use.
-    pub async fn refresh_tools(self: Arc<Self>, connect_timeout: Duration) -> Result<Arc<Vec<Value>>, GwError> {
+    pub async fn refresh_tools(
+        self: Arc<Self>,
+        connect_timeout: Duration,
+    ) -> Result<Arc<Vec<Value>>, GwError> {
         let deadline = Instant::now() + connect_timeout;
-        let peer = match tokio::time::timeout_at(deadline, self.ensure_connected(connect_timeout)).await {
-            Err(_) => {
-                return Err(GwError::transport_not_sent(format!(
-                    "connect timed out after {}s",
-                    connect_timeout.as_secs()
-                )))
-            }
-            Ok(r) => r?,
-        };
+        let peer =
+            match tokio::time::timeout_at(deadline, self.ensure_connected(connect_timeout)).await {
+                Err(_) => {
+                    return Err(GwError::transport_not_sent(format!(
+                        "connect timed out after {}s",
+                        connect_timeout.as_secs()
+                    )))
+                }
+                Ok(r) => r?,
+            };
         self.fetch_tools(&peer, deadline).await
     }
 
@@ -746,7 +796,10 @@ impl ChildSlot {
             _ = &mut cancel => SendOutcome::Cancelled,
             _ = async { let _ = shutdown.wait_for(|v| *v).await; } => SendOutcome::Aborted,
         };
-        self.progress.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         if matches!(
             outcome,
             SendOutcome::Timeout | SendOutcome::Cancelled | SendOutcome::Aborted
@@ -832,7 +885,9 @@ mod tests {
 
     #[test]
     fn detects_401_text() {
-        assert!(looks_like_401("Send message error HTTP 401 Unauthorized: x"));
+        assert!(looks_like_401(
+            "Send message error HTTP 401 Unauthorized: x"
+        ));
         assert!(!looks_like_401("HTTP 500"));
     }
 }

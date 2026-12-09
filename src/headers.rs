@@ -187,17 +187,25 @@ mod tests {
                 timeout_s: Some(5),
             }),
         );
-        headers.insert("X-Static".to_string(), HeaderValue::Literal("static-value-1".into()));
-        (HeaderResolver::new("srv", headers, scrubber.clone(), log), scrubber)
+        headers.insert(
+            "X-Static".to_string(),
+            HeaderValue::Literal("static-value-1".into()),
+        );
+        (
+            HeaderResolver::new("srv", headers, scrubber.clone(), log),
+            scrubber,
+        )
     }
 
     #[tokio::test]
     async fn command_output_and_static() {
-        let (r, scrubber) = resolver(&["printf", "Bearer cmd-secret-9\\n"], Some(60));
+        let (r, scrubber) = resolver(&["printf", "Bearer tok-cmd-9\\n"], Some(60));
         let h = r.resolve().await.unwrap();
-        assert!(h.contains(&("Authorization".to_string(), "Bearer cmd-secret-9".to_string())));
+        let want = ("Authorization".to_string(), "Bearer tok-cmd-9".to_string());
+        assert!(h.contains(&want));
         assert!(h.contains(&("X-Static".to_string(), "static-value-1".to_string())));
-        assert!(!scrubber.scrub("x cmd-secret-9 x static-value-1").contains("secret"));
+        let out = scrubber.scrub("x tok-cmd-9 x static-value-1");
+        assert!(!out.contains("tok-cmd-9") && !out.contains("static-value-1"));
     }
 
     #[tokio::test]

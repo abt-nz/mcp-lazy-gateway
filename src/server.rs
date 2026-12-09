@@ -265,8 +265,18 @@ mod tests {
         let c = parse_call_args(m.as_object().unwrap()).unwrap();
         assert_eq!((c.server.as_str(), c.tool.as_str()), ("a", "t"));
         assert!(parse_call_args(json!({"server": "a"}).as_object().unwrap()).is_err());
-        assert!(parse_call_args(json!({"server": "a", "tool": "t", "args": 5}).as_object().unwrap()).is_err());
-        let t = parse_tools_args(json!({"names": ["x"], "refresh": true}).as_object().unwrap()).unwrap();
+        assert!(parse_call_args(
+            json!({"server": "a", "tool": "t", "args": 5})
+                .as_object()
+                .unwrap()
+        )
+        .is_err());
+        let t = parse_tools_args(
+            json!({"names": ["x"], "refresh": true})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
         assert!(t.refresh && t.names == ["x"]);
         assert!(parse_tools_args(json!({"names": "x"}).as_object().unwrap()).is_err());
     }

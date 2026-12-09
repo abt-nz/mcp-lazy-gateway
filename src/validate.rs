@@ -22,7 +22,9 @@ pub enum Validation {
 }
 
 pub fn validate(schema: &Value, args: &Value) -> Validation {
-    let size = serde_json::to_string(schema).map(|s| s.len()).unwrap_or(usize::MAX);
+    let size = serde_json::to_string(schema)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
     if size > MAX_SCHEMA_BYTES {
         return Validation::Skipped(format!("input schema larger than {MAX_SCHEMA_BYTES} bytes"));
     }
@@ -160,11 +162,17 @@ fn node(schema: &Value, v: &Value, path: &str, depth: usize) -> Result<(), Strin
     if let Some(t) = obj.get("type") {
         let ok = match t {
             Value::String(x) => type_matches(x, v),
-            Value::Array(a) => a.iter().any(|x| x.as_str().is_some_and(|x| type_matches(x, v))),
+            Value::Array(a) => a
+                .iter()
+                .any(|x| x.as_str().is_some_and(|x| type_matches(x, v))),
             _ => true,
         };
         if !ok {
-            return Err(format!("{path}: expected {}, got {}", type_desc(t), type_name(v)));
+            return Err(format!(
+                "{path}: expected {}, got {}",
+                type_desc(t),
+                type_name(v)
+            ));
         }
     }
     if let Some(Value::Array(e)) = obj.get("enum") {
@@ -313,7 +321,10 @@ mod tests {
     #[test]
     fn accepts_valid() {
         assert_eq!(
-            validate(&schema(), &json!({"q": "x", "n": 3, "tags": ["a"], "mode": "a"})),
+            validate(
+                &schema(),
+                &json!({"q": "x", "n": 3, "tags": ["a"], "mode": "a"})
+            ),
             Validation::Valid
         );
     }
@@ -346,13 +357,19 @@ mod tests {
 
     #[test]
     fn unusable_schemas_are_skipped() {
-        assert!(matches!(validate(&json!(5), &json!({})), Validation::Skipped(_)));
+        assert!(matches!(
+            validate(&json!(5), &json!({})),
+            Validation::Skipped(_)
+        ));
         assert!(matches!(
             validate(&json!({"type": "wat"}), &json!({})),
             Validation::Skipped(_)
         ));
         assert!(matches!(
-            validate(&json!({"properties": {"a": {"required": "no"}}}), &json!({})),
+            validate(
+                &json!({"properties": {"a": {"required": "no"}}}),
+                &json!({})
+            ),
             Validation::Skipped(_)
         ));
         let big = json!({"description": "x".repeat(MAX_SCHEMA_BYTES + 1)});
@@ -361,7 +378,10 @@ mod tests {
         for _ in 0..(MAX_DEPTH + 5) {
             deep = json!({"properties": {"a": deep}});
         }
-        assert!(matches!(validate(&deep, &json!({})), Validation::Skipped(_)));
+        assert!(matches!(
+            validate(&deep, &json!({})),
+            Validation::Skipped(_)
+        ));
     }
 
     #[test]

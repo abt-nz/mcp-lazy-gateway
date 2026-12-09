@@ -386,9 +386,9 @@ fn open_checked(path: &Path) -> Result<(File, ChangeKey), ConfigError> {
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| ConfigError::Io {
-        path: p.clone(),
-        reason: e.kind().to_string(),
-    })?;
+            path: p.clone(),
+            reason: e.kind().to_string(),
+        })?;
     let meta = file.metadata().map_err(|e| ConfigError::Io {
         path: p.clone(),
         reason: e.kind().to_string(),

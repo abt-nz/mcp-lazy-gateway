@@ -84,8 +84,12 @@ async fn run(cli: Cli) -> Result<(), String> {
         None => default_state_dir()?,
     };
     let log = Arc::new(
-        ProfileLog::open(&state_dir, snap.profile.as_deref(), scrubber.clone())
-            .map_err(|e| format!("cannot open the profile log in {}: {e}", state_dir.display()))?,
+        ProfileLog::open(&state_dir, snap.profile.as_deref(), scrubber.clone()).map_err(|e| {
+            format!(
+                "cannot open the profile log in {}: {e}",
+                state_dir.display()
+            )
+        })?,
     );
     eprintln!(
         "mcp-lazy-gateway: config ok, {} server(s) visible",

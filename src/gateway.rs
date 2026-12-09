@@ -146,7 +146,9 @@ impl Gateway {
                 let msg = self.sc(&e.to_string());
                 let mut last = self.reload_error.lock().unwrap_or_else(|e| e.into_inner());
                 if last.as_deref() != Some(msg.as_str()) {
-                    self.deps.log.write("error", None, &format!("config reload rejected: {msg}"));
+                    self.deps
+                        .log
+                        .write("error", None, &format!("config reload rejected: {msg}"));
                     self.audit.reload(&ReloadRecord {
                         applied: false,
                         error: Some(msg.clone()),
@@ -161,7 +163,10 @@ impl Gateway {
     }
 
     fn reload_error(&self) -> Option<String> {
-        self.reload_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.reload_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Cancel in-flight calls (stdin EOF / shutdown).
@@ -193,7 +198,13 @@ impl Gateway {
     }
 
     /// A gateway-authored error reply: `isError`, server name and description included.
-    fn error_reply(&self, server: &str, cfg: Option<&ServerConfig>, class: &str, msg: &str) -> Value {
+    fn error_reply(
+        &self,
+        server: &str,
+        cfg: Option<&ServerConfig>,
+        class: &str,
+        msg: &str,
+    ) -> Value {
         let desc = self.sc(&Self::desc_of(cfg));
         let text = format!(
             "[mcp-lazy-gateway] {class} error | server: {server}{} | description: {}\n{}",
@@ -259,7 +270,9 @@ impl Gateway {
         let snap = self.check_reload();
         let mut list = Vec::new();
         for name in snap.visible_server_names() {
-            let Some(cfg) = snap.server(name) else { continue };
+            let Some(cfg) = snap.server(name) else {
+                continue;
+            };
             let slot = self.registry.peek(name);
             let state = slot
                 .as_ref()
@@ -297,9 +310,7 @@ impl Gateway {
                     Value::Null,
                     cfg.command
                         .as_deref()
-                        .map(|c| {
-                            Value::String(self.sc(c.rsplit('/').next().unwrap_or(c)))
-                        })
+                        .map(|c| Value::String(self.sc(c.rsplit('/').next().unwrap_or(c))))
                         .unwrap_or(Value::Null),
                 ),
             };
@@ -345,14 +356,21 @@ impl Gateway {
                 }
                 vec![s.clone()]
             }
-            None => snap.visible_server_names().iter().map(|s| s.to_string()).collect(),
+            None => snap
+                .visible_server_names()
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         };
 
         // Per server: Some(Ok(tools)) checked, Some(Err) failed, None not checked.
-        let mut results: BTreeMap<String, Option<Result<Arc<Vec<Value>>, GwError>>> = BTreeMap::new();
+        let mut results: BTreeMap<String, Option<Result<Arc<Vec<Value>>, GwError>>> =
+            BTreeMap::new();
         let mut set = tokio::task::JoinSet::new();
         for name in &targets {
-            let Some((slot, guard)) = self.registry.acquire(&snap, name) else { continue };
+            let Some((slot, guard)) = self.registry.acquire(&snap, name) else {
+                continue;
+            };
             let cached = slot.cached_tools();
             let single = a.server.is_some();
             if a.refresh || (single && cached.is_none()) {
@@ -399,7 +417,9 @@ impl Gateway {
         let mut denied_names: Vec<String> = Vec::new();
         let mut found_names: Vec<String> = Vec::new();
         for (name, res) in &results {
-            let Some(cfg) = snap.server(name) else { continue };
+            let Some(cfg) = snap.server(name) else {
+                continue;
+            };
             let desc = self.sc(&Self::desc_of(Some(cfg)));
             let state = self
                 .registry
@@ -417,7 +437,9 @@ impl Gateway {
                 Some(Ok(tools)) => {
                     let mut hidden = 0usize;
                     for t in tools.iter() {
-                        let Some(tname) = t.get("name").and_then(Value::as_str) else { continue };
+                        let Some(tname) = t.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
                         let tdesc = t.get("description").and_then(Value::as_str).unwrap_or("");
                         if !terms.is_empty() {
                             let hay = format!("{tname} {tdesc}").to_lowercase();
@@ -509,7 +531,11 @@ impl Gateway {
             prod: cfg.prod,
             profile: snap.profile.clone(),
             tool: a.tool.clone(),
-            arg_keys: a.args.as_ref().map(|m| m.keys().cloned().collect()).unwrap_or_default(),
+            arg_keys: a
+                .args
+                .as_ref()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default(),
             arg_bytes: arg_value.to_string().len(),
         };
         // Policy first: nothing is connected for a denied call.
@@ -527,7 +553,9 @@ impl Gateway {
         }
         self.audit.call_started(&rec);
         let t0 = Instant::now();
-        let (outcome, reply) = self.call_inner(&snap, cfg, &a, arg_value, cancel, progress, t0).await;
+        let (outcome, reply) = self
+            .call_inner(&snap, cfg, &a, arg_value, cancel, progress, t0)
+            .await;
         self.audit.call_finished(&rec, &outcome, t0.elapsed());
         reply
     }
@@ -559,10 +587,14 @@ impl Gateway {
         };
 
         // Queue for a slot of this child; the wait counts against timeout_s.
-        let permit = match tokio::time::timeout_at(deadline, slot.sem.clone().acquire_owned()).await {
+        let permit = match tokio::time::timeout_at(deadline, slot.sem.clone().acquire_owned()).await
+        {
             Ok(Ok(p)) => p,
             Ok(Err(_)) => {
-                return not_sent(self, &GwError::gateway("not sent: the server slot was closed"));
+                return not_sent(
+                    self,
+                    &GwError::gateway("not sent: the server slot was closed"),
+                );
             }
             Err(_) => {
                 let e = GwError::gateway(format!(
