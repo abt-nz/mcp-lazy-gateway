@@ -59,6 +59,8 @@ pub struct Gateway {
     audit: Arc<dyn AuditSink>,
     next_call: AtomicU64,
     reload_error: Mutex<Option<String>>,
+    /// Hash of the last rejected file, so each distinct rejected file is audited once.
+    rejected_hash: Mutex<Option<String>>,
     shutdown_tx: watch::Sender<bool>,
     /// `mcp_call`s between their `call-started` record and their `call-finished` record.
     active_calls: Arc<AtomicUsize>,
@@ -152,6 +154,7 @@ impl Gateway {
             audit,
             next_call: AtomicU64::new(1),
             reload_error: Mutex::new(None),
+            rejected_hash: Mutex::new(None),
             shutdown_tx,
             active_calls: Arc::new(AtomicUsize::new(0)),
         });
@@ -185,9 +188,11 @@ impl Gateway {
         match result {
             Ok(Reload::Unchanged) => {
                 *self.reload_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.rejected_hash.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             Ok(Reload::Reloaded(snap)) => {
                 *self.reload_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.rejected_hash.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.register_secrets(&snap);
                 self.deps.log.write("info", None, "config reloaded");
                 self.audit.reload(&ReloadRecord {
@@ -200,7 +205,12 @@ impl Gateway {
             Err(e) => {
                 let msg = self.sc(&e.to_string());
                 let mut last = self.reload_error.lock().unwrap_or_else(|e| e.into_inner());
-                if last.as_deref() != Some(msg.as_str()) {
+                let mut last_hash = self.rejected_hash.lock().unwrap_or_else(|e| e.into_inner());
+                // Dedupe on the file content (falling back to the message when the
+                // file could not be read), never on the message alone.
+                let key = rejected_hash.clone().unwrap_or_else(|| format!("msg:{msg}"));
+                if last_hash.as_deref() != Some(key.as_str()) {
+                    *last_hash = Some(key);
                     self.deps
                         .log
                         .write("error", None, &format!("config reload rejected: {msg}"));
