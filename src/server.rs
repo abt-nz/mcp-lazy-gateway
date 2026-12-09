@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::child::{CancelFuture, ProgressMsg};
 use crate::error::cap_chars;
-use crate::gateway::{CallArgs, Gateway, ToolsArgs};
+use crate::gateway::{CallArgs, Gateway, LogArgs, ToolsArgs};
 
 const INSTRUCTIONS: &str = "This gateway reaches other MCP servers (children) on demand. \
 Call mcp_servers first to see the children of the active profile, their descriptions, PROD flags and states. \
@@ -60,15 +60,15 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "mcp_log",
-            "description": "Show the gateway log or audit records of the active profile (connect failures, header command errors, child stderr). Not implemented yet.",
+            "description": "Read-only view of the active profile: kind=log shows the gateway log (connect failures, header command errors, child stderr and log notifications), kind=audit shows the audit records of all gateway processes of this profile as one feed ordered by time. Optional filters: server, query (substring), since (RFC 3339 timestamp); lines = the last N entries after filtering (default 50). Entries marked untrusted hold text written by a child server.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["log", "audit"]},
-                    "server": {"type": "string"},
-                    "lines": {"type": "integer", "minimum": 1},
-                    "query": {"type": "string"},
-                    "since": {"type": "string"}
+                    "kind": {"type": "string", "enum": ["log", "audit"], "description": "log (default) or audit"},
+                    "server": {"type": "string", "description": "Only entries about this server"},
+                    "lines": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "How many of the latest matching entries (default 50)"},
+                    "query": {"type": "string", "description": "Case-insensitive substring an entry must contain"},
+                    "since": {"type": "string", "description": "RFC 3339 timestamp; only entries at or after it"}
                 }
             }
         }),
@@ -150,10 +150,50 @@ fn parse_call_args(args: &Map<String, Value>) -> Result<CallArgs, String> {
     })
 }
 
+fn parse_log_args(args: &Map<String, Value>) -> Result<LogArgs, String> {
+    let kind = arg_str(args, "kind")?.unwrap_or_else(|| "log".to_string());
+    let lines = match args.get("lines") {
+        None | Some(Value::Null) => 50,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=1000).contains(&n) => n as usize,
+            _ => return Err("argument \"lines\" must be an integer from 1 to 1000".into()),
+        },
+    };
+    Ok(LogArgs {
+        kind,
+        server: arg_str(args, "server")?,
+        lines,
+        query: arg_str(args, "query")?,
+        since: arg_str(args, "since")?,
+    })
+}
+
 fn to_result(v: Value) -> Result<CallToolResponse, McpError> {
     serde_json::from_value::<CallToolResult>(v)
         .map(CallToolResponse::from)
         .map_err(|e| McpError::internal_error(format!("cannot build tool result: {e}"), None))
+}
+
+/// Convert a reply; if that fails, still answer with a gateway error that names the
+/// server and its description and says the call may have executed.
+pub fn to_result_or_error(
+    gw: &Gateway,
+    reply: Value,
+    server: Option<&str>,
+) -> Result<CallToolResponse, McpError> {
+    match to_result(reply) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            let name = server.unwrap_or("-");
+            let desc = server.map(|s| gw.server_description(s)).unwrap_or_default();
+            let text = format!(
+                "[mcp-lazy-gateway] gateway error | server: {name} | description: {}\nthe reply could not be converted to a tool result ({}); if this was a call it may have executed on the child; do not blindly retry",
+                if desc.is_empty() { "(none)" } else { &desc },
+                cap_chars(&gw.scrub(&e.message), 200),
+            );
+            to_result(plain_error(&text))
+        }
+    }
 }
 
 impl ServerHandler for GatewayServer {
@@ -199,9 +239,10 @@ impl ServerHandler for GatewayServer {
                 }
                 Err(e) => plain_error(&format!("mcp_call: {e}")),
             },
-            "mcp_log" => json!({
-                "content": [{"type": "text", "text": "mcp_log: not implemented yet"}]
-            }),
+            "mcp_log" => match parse_log_args(&args) {
+                Ok(a) => self.gw.log(a).await,
+                Err(e) => plain_error(&format!("mcp_log: {e}")),
+            },
             other => {
                 return Err(McpError::invalid_params(
                     format!("unknown tool {other:?}"),
@@ -209,7 +250,12 @@ impl ServerHandler for GatewayServer {
                 ))
             }
         };
-        to_result(reply)
+        let server = if &*request.name == "mcp_call" {
+            args.get("server").and_then(Value::as_str)
+        } else {
+            None
+        };
+        to_result_or_error(&self.gw, reply, server)
     }
 }
 

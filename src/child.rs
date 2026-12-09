@@ -447,7 +447,17 @@ impl ChildSlot {
 
     /// Close a stdio child that has been idle for `idle`. Returns true if closed.
     pub async fn idle_close(&self, idle: Duration) -> bool {
-        if self.spec.transport != Transport::Stdio || self.inflight.load(Ordering::SeqCst) > 0 {
+        if self.spec.transport != Transport::Stdio {
+            return false;
+        }
+        // Hold the connection lock from the in-flight check through the take: a call that
+        // starts meanwhile waits for the lock and then reconnects instead of using a
+        // connection that is being closed.
+        let mut guard = match self.conn.try_lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        if self.inflight.load(Ordering::SeqCst) > 0 {
             return false;
         }
         let stale = self
@@ -459,14 +469,13 @@ impl ChildSlot {
         if !stale {
             return false;
         }
-        let has = match self.conn.try_lock() {
-            Ok(g) => g.is_some(),
-            Err(_) => return false,
+        let Some(mut conn) = guard.take() else {
+            return false;
         };
-        if has {
-            self.close().await;
-        }
-        has
+        self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(guard);
+        let _ = conn.service.close_with_timeout(Duration::from_secs(3)).await;
+        true
     }
 
     pub fn generation(&self) -> u64 {
@@ -566,7 +575,12 @@ impl ChildSlot {
                 *guard = Some(conn);
                 Ok(peer)
             }
-            Err(ConnectFailure::Gateway(e)) => Err(e),
+            Err(ConnectFailure::Gateway(e)) => {
+                // e.g. a header command failure: mcp_servers shows it as the state.
+                *self.last_error.lock().unwrap_or_else(|x| x.into_inner()) =
+                    Some(self.sanitize(&e.message));
+                Err(e)
+            }
             Err(ConnectFailure::Auth(m)) | Err(ConnectFailure::Other(m)) => {
                 let m = self.sanitize(&m);
                 self.deps
@@ -668,7 +682,8 @@ impl ChildSlot {
     async fn connect_stdio(&self, timeout: Duration) -> Result<Conn, ConnectFailure> {
         let program = self.spec.command.clone().unwrap_or_default();
         let mut cmd = tokio::process::Command::new(&program);
-        cmd.args(&self.spec.args).env_clear();
+        // kill_on_drop: a child must never outlive the gateway (shutdown, runtime drop).
+        cmd.args(&self.spec.args).env_clear().kill_on_drop(true);
         for k in BASELINE_ENV {
             if let Some(v) = std::env::var_os(k) {
                 cmd.env(k, v);
@@ -721,8 +736,21 @@ impl ChildSlot {
         peer: &Peer<RoleClient>,
         deadline: Instant,
     ) -> Result<Arc<Vec<Value>>, GwError> {
-        // Clear the flag first: a list_changed arriving during the fetch keeps it set.
-        self.tools_dirty.store(false, Ordering::SeqCst);
+        // Clear the flag first (a list_changed arriving during the fetch keeps it set),
+        // but only a successful fetch may leave it cleared.
+        let was_dirty = self.tools_dirty.swap(false, Ordering::SeqCst);
+        let r = self.fetch_tools_inner(peer, deadline).await;
+        if r.is_err() && was_dirty {
+            self.tools_dirty.store(true, Ordering::SeqCst);
+        }
+        r
+    }
+
+    async fn fetch_tools_inner(
+        &self,
+        peer: &Peer<RoleClient>,
+        deadline: Instant,
+    ) -> Result<Arc<Vec<Value>>, GwError> {
         let mut all: Vec<Value> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen: Vec<String> = Vec::new();

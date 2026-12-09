@@ -336,6 +336,8 @@ pub struct Snapshot {
     pub config: Config,
     pub profile: Option<String>,
     pub key: ChangeKey,
+    /// Hex SHA-256 of the config file text this snapshot was parsed from.
+    pub hash: String,
 }
 
 impl Snapshot {
@@ -387,7 +389,7 @@ fn euid() -> u32 {
 }
 
 /// Open once, fstat the descriptor, enforce ownership and mode.
-fn open_checked(path: &Path) -> Result<(File, ChangeKey), ConfigError> {
+pub fn open_checked(path: &Path) -> Result<(File, ChangeKey), ConfigError> {
     let p = path.display().to_string();
     // O_NONBLOCK so that opening a FIFO or device fails fast (the fstat below rejects it)
     // instead of blocking the gateway.
@@ -464,15 +466,11 @@ pub fn parse_snapshot(
         config,
         profile,
         key,
+        hash: crate::hash::sha256_hex(text.as_bytes()),
     })
 }
 
-fn read_snapshot(
-    path: &Path,
-    file: File,
-    key: ChangeKey,
-    profile: Option<&str>,
-) -> Result<Snapshot, ConfigError> {
+fn read_text(path: &Path, file: File) -> Result<String, ConfigError> {
     let p = path.display().to_string();
     let mut text = String::new();
     file.take(MAX_CONFIG_BYTES + 1)
@@ -487,7 +485,24 @@ fn read_snapshot(
             reason: "file too large".into(),
         });
     }
-    parse_snapshot(&text, profile, key, &p)
+    Ok(text)
+}
+
+/// Read a config file with the loader's checks (regular file, owned by the current user,
+/// no group/world access) and return its text.
+pub fn read_text_checked(path: &Path) -> Result<String, ConfigError> {
+    let (file, _key) = open_checked(path)?;
+    read_text(path, file)
+}
+
+fn read_snapshot(
+    path: &Path,
+    file: File,
+    key: ChangeKey,
+    profile: Option<&str>,
+) -> Result<Snapshot, ConfigError> {
+    let text = read_text(path, file)?;
+    parse_snapshot(&text, profile, key, &path.display().to_string())
 }
 
 /// Load a config file securely and resolve the profile.
@@ -509,6 +524,8 @@ pub struct Reloader {
     path: PathBuf,
     profile: Option<String>,
     current: Mutex<Arc<Snapshot>>,
+    /// Hash of the last file text that was read but rejected (parse or validation error).
+    rejected: Mutex<Option<String>>,
 }
 
 impl Reloader {
@@ -518,7 +535,16 @@ impl Reloader {
             path,
             profile,
             current: Mutex::new(Arc::new(snap)),
+            rejected: Mutex::new(None),
         })
+    }
+
+    /// Hash of the file text of the most recent rejected reload, if any.
+    pub fn rejected_hash(&self) -> Option<String> {
+        self.rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The current immutable snapshot (in-flight calls keep the one they took).
@@ -536,18 +562,28 @@ impl Reloader {
     /// The key is compared under a short lock, the file is parsed outside the lock and the
     /// swap happens after re-checking that nobody swapped in the meantime.
     pub fn reload_if_changed(&self) -> Result<Reload, ConfigError> {
+        *self.rejected.lock().unwrap_or_else(|e| e.into_inner()) = None;
         for _ in 0..3 {
             let (file, key) = open_checked(&self.path)?;
             let seen = self.lock().key;
             if key == seen {
                 return Ok(Reload::Unchanged);
             }
-            let snap = Arc::new(read_snapshot(
-                &self.path,
-                file,
-                key,
+            let text = read_text(&self.path, file)?;
+            let parsed = parse_snapshot(
+                &text,
                 self.profile.as_deref(),
-            )?);
+                key,
+                &self.path.display().to_string(),
+            );
+            let snap = match parsed {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    *self.rejected.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(crate::hash::sha256_hex(text.as_bytes()));
+                    return Err(e);
+                }
+            };
             let mut guard = self.lock();
             if guard.key == seen {
                 *guard = snap.clone();
