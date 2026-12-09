@@ -92,6 +92,16 @@ impl<'de> Deserialize<'de> for HeaderValue {
 /// secret value that serde would echo back (`invalid type: string "..."`) never reaches
 /// an error message. Field names are backtick-quoted by serde and stay readable.
 pub fn redact_serde_message(msg: &str) -> String {
+    // `unknown variant `<value>`` echoes a value of the file in backticks.
+    let mut owned = msg.to_string();
+    const VARIANT: &str = "unknown variant `";
+    if let Some(i) = owned.find(VARIANT) {
+        let start = i + VARIANT.len();
+        if let Some(len) = owned[start..].find('`') {
+            owned.replace_range(start..start + len, "<redacted>");
+        }
+    }
+    let msg = owned.as_str();
     let mut out = String::with_capacity(msg.len());
     let mut in_quote = false;
     let mut escaped = false;

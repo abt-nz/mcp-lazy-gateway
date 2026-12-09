@@ -33,6 +33,9 @@ const DESC_CAP: usize = 200;
 const INSTRUCTIONS_CAP: usize = 2000;
 const META_KEY: &str = "mcp-lazy-gateway";
 
+/// Per server: `Some(Ok(tools))` checked, `Some(Err)` failed, `None` not checked.
+type Checked = Option<Result<Arc<Vec<Value>>, GwError>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct ToolsArgs {
     pub server: Option<String>,
@@ -364,8 +367,7 @@ impl Gateway {
         };
 
         // Per server: Some(Ok(tools)) checked, Some(Err) failed, None not checked.
-        let mut results: BTreeMap<String, Option<Result<Arc<Vec<Value>>, GwError>>> =
-            BTreeMap::new();
+        let mut results: BTreeMap<String, Checked> = BTreeMap::new();
         let mut set = tokio::task::JoinSet::new();
         for name in &targets {
             let Some((slot, guard)) = self.registry.acquire(&snap, name) else {

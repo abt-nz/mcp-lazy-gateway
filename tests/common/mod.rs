@@ -43,3 +43,154 @@ pub fn write600(path: &Path, text: &str) {
 pub fn http(extra: &str) -> String {
     format!(r#"{{"transport":"http","url":"https://example.com/mcp"{extra}}}"#)
 }
+
+pub mod fake_http;
+
+use mcp_lazy_gateway::audit::RecordingAudit;
+use mcp_lazy_gateway::child::Knobs;
+use mcp_lazy_gateway::config::Reloader;
+use mcp_lazy_gateway::gateway::{CallArgs, Gateway};
+use mcp_lazy_gateway::log::ProfileLog;
+use mcp_lazy_gateway::scrub::Scrubber;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+pub struct Harness {
+    pub gw: Arc<Gateway>,
+    pub audit: Arc<RecordingAudit>,
+    pub dir: TmpDir,
+    pub cfg_path: PathBuf,
+    pub state_dir: PathBuf,
+}
+
+impl Harness {
+    pub fn log_text(&self) -> String {
+        fs::read_to_string(self.state_dir.join("default.log")).unwrap_or_default()
+    }
+
+    pub fn rewrite_config(&self, text: &str) {
+        // make sure the change key (mtime, size, inode) differs
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write600(&self.cfg_path, text);
+    }
+
+    pub async fn call(&self, server: &str, tool: &str, args: Value) -> Value {
+        let args = match args {
+            Value::Object(m) => Some(m),
+            _ => None,
+        };
+        self.gw
+            .call(
+                CallArgs {
+                    server: server.into(),
+                    tool: tool.into(),
+                    args,
+                },
+                Box::pin(std::future::pending()),
+                None,
+            )
+            .await
+    }
+}
+
+pub fn harness_with(config: &str, knobs: Knobs) -> Harness {
+    let dir = TmpDir::new("gw");
+    let cfg_path = dir.path("servers.json");
+    write600(&cfg_path, config);
+    let state_dir = dir.path("state");
+    let scrubber = Arc::new(Scrubber::new());
+    let log = Arc::new(ProfileLog::open(&state_dir, None, scrubber.clone()).unwrap());
+    let audit = Arc::new(RecordingAudit::default());
+    let reloader = Reloader::new(cfg_path.clone(), None).unwrap();
+    let gw = Gateway::new(reloader, log, scrubber, knobs, audit.clone());
+    Harness {
+        gw,
+        audit,
+        dir,
+        cfg_path,
+        state_dir,
+    }
+}
+
+pub fn harness(config: &str) -> Harness {
+    harness_with(config, Knobs::default())
+}
+
+/// Concatenated text of all text blocks of a tool reply.
+pub fn text_of(reply: &Value) -> String {
+    reply["content"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+pub fn is_error(reply: &Value) -> bool {
+    reply["isError"].as_bool().unwrap_or(false)
+}
+
+/// The JSON document returned by mcp_servers / mcp_tools.
+pub fn json_of(reply: &Value) -> Value {
+    serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// Path of the fake stdio child (an example binary built by `cargo test`).
+pub fn fake_stdio_path() -> String {
+    let exe = std::env::current_exe().unwrap();
+    let debug_dir = exe.parent().unwrap().parent().unwrap();
+    let p = debug_dir.join("examples").join("fake_stdio_child");
+    assert!(p.exists(), "missing {}", p.display());
+    p.display().to_string()
+}
+
+fn with_extra(mut v: Value, extra: &Value) -> Value {
+    if let Some(m) = extra.as_object() {
+        for (k, val) in m {
+            v[k] = val.clone();
+        }
+    }
+    v
+}
+
+pub fn http_server(url: &str, extra: Value) -> Value {
+    with_extra(
+        json!({
+            "transport": "http",
+            "url": url,
+            "description": "Example HTTP child",
+            "allow": ["echo", "sleep", "progress", "late"],
+        }),
+        &extra,
+    )
+}
+
+pub fn stdio_server(extra: Value) -> Value {
+    with_extra(
+        json!({
+            "transport": "stdio",
+            "command": fake_stdio_path(),
+            "description": "Example stdio child",
+            "allow": ["*"],
+            "deny": ["danger"],
+        }),
+        &extra,
+    )
+}
+
+pub fn config_of(servers: Value) -> String {
+    json!({"servers": servers}).to_string()
+}
+
+pub async fn wait_until<F: Fn() -> bool>(what: &str, f: F) {
+    for _ in 0..100 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}

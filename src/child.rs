@@ -757,6 +757,7 @@ impl ChildSlot {
     /// Hand one `tools/call` to the transport and wait for the outcome. The gateway never
     /// sends it twice. On timeout, upstream cancel or shutdown a `notifications/cancelled`
     /// goes to the child.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_call(
         &self,
         peer: &Peer<RoleClient>,

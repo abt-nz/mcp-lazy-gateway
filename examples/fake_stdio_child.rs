@@ -1,0 +1,165 @@
+//! A fake stdio MCP server for the gateway tests (example.com names only, no network).
+//! Line-delimited JSON-RPC on stdin/stdout, no dependency on the MCP SDK.
+
+use std::io::{BufRead, Write};
+
+use serde_json::{json, Value};
+
+const PAGE: usize = 3;
+
+fn tool_defs(late: bool) -> Vec<Value> {
+    let mut v = vec![
+        json!({"name": "echo", "description": "Echo the text back",
+               "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}),
+        json!({"name": "slow", "description": "Sleep for secs seconds",
+               "inputSchema": {"type": "object", "properties": {"secs": {"type": "integer"}}}}),
+        json!({"name": "fail", "description": "Always reports a tool error",
+               "inputSchema": {"type": "object"}}),
+        json!({"name": "progress", "description": "Reports progress, then answers",
+               "inputSchema": {"type": "object"}}),
+        json!({"name": "die", "description": "Exits without answering",
+               "inputSchema": {"type": "object"}}),
+        json!({"name": "count", "description": "How many tools/call were received",
+               "inputSchema": {"type": "object"}}),
+        json!({"name": "bump", "description": "Adds a tool and sends list_changed",
+               "inputSchema": {"type": "object"}}),
+        json!({"name": "danger", "description": "Not in any allow list",
+               "inputSchema": {"type": "object"}}),
+    ];
+    if late {
+        v.push(json!({"name": "late", "description": "Appears after bump",
+                      "inputSchema": {"type": "object"}}));
+    }
+    v
+}
+
+fn send(v: &Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+fn main() {
+    let mut calls = 0u64;
+    let mut late = false;
+    eprintln!("fake-stderr: started");
+    if let Ok(v) = std::env::var("FAKE_ECHO_ENV") {
+        eprintln!("fake-stderr: env value {v}");
+    }
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let reply = |result: Value| {
+            if let Some(id) = &id {
+                send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+            }
+        };
+        match method {
+            "initialize" => {
+                let pv = params
+                    .get("protocolVersion")
+                    .cloned()
+                    .unwrap_or_else(|| json!("2025-03-26"));
+                reply(json!({
+                    "protocolVersion": pv,
+                    "capabilities": {"tools": {"listChanged": true}},
+                    "serverInfo": {"name": "fake-stdio-child", "version": "0.0.1"},
+                    "instructions": "fake stdio child instructions"
+                }));
+            }
+            "ping" => reply(json!({})),
+            "tools/list" => {
+                let all = tool_defs(late);
+                let start = params
+                    .get("cursor")
+                    .and_then(Value::as_str)
+                    .and_then(|c| c.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let end = (start + PAGE).min(all.len());
+                let mut res = json!({"tools": all[start..end].to_vec()});
+                if end < all.len() {
+                    res["nextCursor"] = json!(end.to_string());
+                }
+                reply(res);
+            }
+            "tools/call" => {
+                calls += 1;
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                match name {
+                    "echo" => {
+                        let t = args.get("text").and_then(Value::as_str).unwrap_or("");
+                        reply(json!({
+                            "content": [{"type": "text", "text": format!("echo:{t}")}],
+                            "structuredContent": {"text": t}
+                        }));
+                    }
+                    "slow" => {
+                        let secs = args.get("secs").and_then(Value::as_u64).unwrap_or(1);
+                        std::thread::sleep(std::time::Duration::from_secs(secs));
+                        reply(json!({"content": [{"type": "text", "text": "slept"}]}));
+                    }
+                    "fail" => reply(json!({
+                        "content": [{"type": "text", "text": "child says no"}],
+                        "isError": true
+                    })),
+                    "progress" => {
+                        let token = params
+                            .pointer("/_meta/progressToken")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        for i in 1..=2 {
+                            send(&json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                                "params": {"progressToken": token, "progress": i, "total": 2,
+                                           "message": format!("step {i}")}}));
+                        }
+                        reply(json!({"content": [{"type": "text", "text": "progress done"}]}));
+                    }
+                    "die" => std::process::exit(1),
+                    "count" => reply(json!({
+                        "content": [{"type": "text", "text": format!("calls:{calls}")}]
+                    })),
+                    "bump" => {
+                        late = true;
+                        reply(json!({"content": [{"type": "text", "text": "bumped"}]}));
+                        send(&json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+                    }
+                    _ => {
+                        if let Some(id) = &id {
+                            send(&json!({"jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32602, "message": "unknown tool"}}));
+                        }
+                    }
+                }
+            }
+            "notifications/initialized" => {
+                // A child that asks things of the client: it must be refused.
+                send(&json!({"jsonrpc": "2.0", "id": 9001, "method": "sampling/createMessage",
+                    "params": {"messages": [], "maxTokens": 1}}));
+                send(&json!({"jsonrpc": "2.0", "method": "notifications/message",
+                    "params": {"level": "info", "logger": "fake", "data": "fake child log line"}}));
+            }
+            m if m.starts_with("notifications/") => {}
+            _ if id.is_some() && msg.get("method").is_none() => {
+                // a response to a request of ours
+                if let Some(code) = msg.pointer("/error/code") {
+                    eprintln!("fake-stderr: sampling answered with code {code}");
+                } else {
+                    eprintln!("fake-stderr: sampling was ANSWERED OK");
+                }
+            }
+            _ => {
+                if let Some(id) = &id {
+                    send(&json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32601, "message": "method not found"}}));
+                }
+            }
+        }
+    }
+}
