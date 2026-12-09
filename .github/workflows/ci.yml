@@ -39,5 +39,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cargo-lock
-          path: Cargo.lock
+          path: |
+            Cargo.lock
+            src
           if-no-files-found: ignore
