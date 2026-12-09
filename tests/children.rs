@@ -380,7 +380,10 @@ async fn progress_is_forwarded_when_a_sink_is_given() {
     // rmcp may run the notification handlers concurrently, so the order is not guaranteed
     let mut got = Vec::new();
     for _ in 0..2 {
-        let m = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         got.push(m.progress);
     }
     got.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -450,7 +453,11 @@ async fn child_requests_are_answered_with_method_not_found() {
     let log = h.log_text();
     assert!(log.contains("sampling answered with code"), "{log}");
     assert!(!log.contains("ANSWERED OK"), "{log}");
-    assert!(log.contains("-32601"), "method-not-found expected: {log}");
+    // the request made while a call was in flight reaches our handler: method-not-found
+    wait_until("the in-call refusal", || {
+        h.log_text().contains("-32601 (id 9002)")
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
