@@ -98,7 +98,7 @@ async fn http_list_call_label_and_audit() {
     assert_eq!(nonce.len(), 24);
     assert!(label.contains(nonce));
     assert_eq!(r["content"][1]["text"], "echo:hi");
-    assert_eq!(r["structuredContent"]["text"], "hi");
+    assert_eq!(r["structuredContent"]["result"]["text"], "hi");
     assert_eq!(r["_meta"]["mcp-lazy-gateway"]["prod"], true);
 
     // a second response gets a different nonce

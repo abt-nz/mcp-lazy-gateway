@@ -63,7 +63,7 @@ async fn four_tools_mcp_log_stub_and_end_to_end_call() {
         .await
         .unwrap();
     let v = serde_json::to_value(&r).unwrap();
-    assert_eq!(v["structuredContent"]["text"], "over mcp");
+    assert_eq!(v["structuredContent"]["result"]["text"], "over mcp");
     assert!(v["content"][0]["text"]
         .as_str()
         .unwrap()

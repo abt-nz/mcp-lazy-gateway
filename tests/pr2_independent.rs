@@ -152,7 +152,7 @@ async fn label_comes_first_and_child_results_are_unmodified() {
 
     let r = h.call("local", "echo", json!({"text": "hello"})).await;
     assert!(!is_error(&r));
-    assert_eq!(r["structuredContent"], json!({"text": "hello"}));
+    assert_eq!(r["structuredContent"]["result"], json!({"text": "hello"}));
     assert_eq!(r["content"][1]["text"], "echo:hello");
 }
 
@@ -245,9 +245,13 @@ async fn canary_in_args_reaches_the_child_and_echoed_results_are_not_altered() {
     assert!(!is_error(&r), "{}", text_of(&r));
     assert_eq!(r["content"][1]["text"], "echo:canary-passthrough-9");
     assert_eq!(
-        r["structuredContent"],
+        r["structuredContent"]["result"],
         json!({"text": "canary-passthrough-9"})
     );
+    // Claude Code shows only structuredContent when present: the label must be inside it.
+    let label = r["structuredContent"]["gateway"]["label"].as_str().unwrap();
+    assert_eq!(label, r["content"][0]["text"].as_str().unwrap());
+    assert!(label.contains("untrusted output"), "{label}");
 }
 
 // --------------------------------------------------------------------- header command
