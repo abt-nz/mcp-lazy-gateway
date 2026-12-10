@@ -50,6 +50,9 @@ enum Command {
         /// Replace the url and headers of a server that already exists
         #[arg(long)]
         force: bool,
+        /// Mark new servers prod: true with an empty allow list (default: allow every tool)
+        #[arg(long)]
+        prod: bool,
     },
     /// Verify the hash chain of an audit file; exit 0 if intact, 1 if broken
     AuditVerify {
@@ -72,6 +75,7 @@ async fn main() -> ExitCode {
             project,
             servers,
             force,
+            prod,
         }) => {
             let config = match cli.config {
                 Some(p) => p,
@@ -89,6 +93,7 @@ async fn main() -> ExitCode {
                 servers,
                 config,
                 force,
+                prod,
             };
             match import::run(&opts) {
                 Ok(out) => {

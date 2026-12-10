@@ -144,7 +144,8 @@ evaluated on every call before anything is connected or sent. Therefore a profil
 - A tool is allowed by a list if it matches one of its entries. Entries are exact names or globs with `*`
   (any run of characters) and `?` (one character), matching the **whole** name, case-sensitive.
 - **Deny beats allow.**
-- An empty or missing `allow` allows nothing. A new server is useless until you list tools.
+- A **missing** `allow` allows every tool of a non-prod server (as if `["*"]`) and nothing of a prod server.
+  An empty `allow: []` allows nothing. Use `deny` to cut out the dangerous tools of a non-prod server.
 - `prod: true`: `allow` may contain **exact names only** (a glob there makes the config invalid and the gateway
   refuses to start or keeps the previous config); `deny` may still use globs. The server is labelled PROD in
   `mcp_servers`, in the label of every `mcp_call` result and in every call record of the audit file. A profile override can never
@@ -316,7 +317,7 @@ Connection and header-command errors end with `see mcp_log(server="<name>")`.
 ## import-claude
 
 ```
-mcp-lazy-gateway import-claude --claude-config ~/.claude.json --project <dir> --server <name>... [--config <servers.json>] [--force]
+mcp-lazy-gateway import-claude --claude-config ~/.claude.json --project <dir> --server <name>... [--config <servers.json>] [--force] [--prod]
 ```
 
 Reads three places, in increasing precedence: top-level `mcpServers` of the Claude config (user scope),
@@ -324,7 +325,8 @@ Reads three places, in increasing precedence: top-level `mcpServers` of the Clau
 (local scope). It copies the url and static headers of `type: http` / `streamable-http` entries into the
 `servers` section of `~/.config/mcp-lazy-gateway/servers.json` (or `--config`; created 0600 if missing).
 
-- Imported servers get an **empty `allow`**: every tool is denied until you list some.
+- New servers get **`allow: ["*"]`**: every tool is usable at once; narrow it with `allow` / `deny` if needed.
+  With `--prod` they get `prod: true` and an **empty `allow`**: nothing is usable until you list exact tool names.
 - stdio and SSE entries are refused, and so is any url or header value containing an unexpanded `${VAR}`: move
   those by hand.
 - An existing name is refused unless `--force`, which replaces url and headers and keeps everything else.

@@ -20,10 +20,19 @@ fn one(extra: &str) -> Snapshot {
 }
 
 #[test]
-fn default_deny_when_allow_missing_or_empty() {
-    assert!(!one("").is_allowed("s", "anything"));
+fn missing_allow_allows_all_on_non_prod_empty_allow_denies_all() {
+    assert!(one("").is_allowed("s", "anything"));
     assert!(!one(r#","allow":[]"#).is_allowed("s", "anything"));
-    assert!(!one(r#","deny":["x"]"#).is_allowed("s", "y"));
+    let d = one(r#","deny":["x"]"#);
+    assert!(d.is_allowed("s", "y"));
+    assert!(!d.is_allowed("s", "x"));
+}
+
+#[test]
+fn missing_allow_on_prod_denies_all() {
+    let s = one(r#","prod":true"#);
+    assert!(!s.is_allowed("s", "anything"));
+    assert!(prod_allow_missing(s.server("s").unwrap(), &[]).is_empty());
 }
 
 #[test]
@@ -127,7 +136,7 @@ fn override_deny_applies_and_server_deny_stays() {
 
 #[test]
 fn override_on_empty_server_allow_does_not_widen() {
-    let servers = r#"{"s":{"transport":"http","url":"https://example.com/mcp"}}"#;
+    let servers = r#"{"s":{"transport":"http","url":"https://example.com/mcp","allow":[]}}"#;
     let profiles = r#"{"p":{"servers":["s"],"overrides":{"s":{"allow":["*"]}}}}"#;
     let s = snap(servers, profiles, Some("p")).unwrap();
     assert!(!s.is_allowed("s", "anything"));

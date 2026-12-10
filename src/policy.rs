@@ -1,7 +1,8 @@
 //! Tool policy: glob matching and the effective permission of a call.
 //!
 //! Effective permission = the server policy allows AND the profile override allows.
-//! Deny beats allow. An empty or missing server `allow` denies everything.
+//! Deny beats allow. A missing server `allow` allows every tool of a non-prod server and
+//! nothing of a prod server; a present one (even empty) allows exactly what it lists.
 //! A profile override can only narrow, never widen, so a prod server cannot be widened.
 
 use crate::config::{Override, ServerConfig};
@@ -48,7 +49,11 @@ pub fn matches_any(patterns: &[String], tool: &str) -> bool {
 /// Override semantics: a missing override `allow` adds no restriction; a present one
 /// (even empty) must match; override `deny` always applies.
 pub fn is_allowed(server: &ServerConfig, ov: Option<&Override>, tool: &str) -> bool {
-    if !matches_any(&server.allow, tool) || matches_any(&server.deny, tool) {
+    let allowed = match &server.allow {
+        Some(list) => matches_any(list, tool),
+        None => !server.prod,
+    };
+    if !allowed || matches_any(&server.deny, tool) {
         return false;
     }
     if let Some(ov) = ov {
@@ -75,6 +80,7 @@ pub fn prod_allow_missing<'a>(server: &'a ServerConfig, tools: &[String]) -> Vec
     server
         .allow
         .iter()
+        .flatten()
         .filter(|a| !tools.iter().any(|t| t == *a))
         .map(String::as_str)
         .collect()
@@ -98,7 +104,7 @@ mod tests {
             timeout_s: None,
             tool_timeouts: BTreeMap::new(),
             prod,
-            allow: allow.iter().map(|s| s.to_string()).collect(),
+            allow: Some(allow.iter().map(|s| s.to_string()).collect()),
             deny: deny.iter().map(|s| s.to_string()).collect(),
             pin: None,
         }

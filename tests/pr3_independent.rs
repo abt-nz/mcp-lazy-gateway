@@ -1035,11 +1035,7 @@ fn import_copies_url_and_headers_from_all_locations_keeping_the_rest() {
     assert_eq!(s["projsrv"]["headers"]["X-Api-Key"], "static-proj-key");
     assert_eq!(s["fromfile"]["headers"]["X-File"], "file-key");
     for n in ["alpha", "viaplain", "projsrv", "fromfile"] {
-        let allow = &s[n]["allow"];
-        assert!(
-            allow.is_null() || allow.as_array().is_some_and(|a| a.is_empty()),
-            "{n}: {allow}"
-        );
+        assert_eq!(s[n]["allow"], serde_json::json!(["*"]), "{n}");
         assert!(!s[n]["prod"].as_bool().unwrap_or(false));
     }
     // another project's registration was not read
