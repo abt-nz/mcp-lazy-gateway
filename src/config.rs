@@ -636,7 +636,10 @@ mod tests {
         assert_eq!(s.visible_server_names(), vec!["a", "b"]);
         assert!(s.is_allowed("a", "x"));
         assert!(!s.is_allowed("a", "y"));
-        assert!(s.is_allowed("b", "x"), "missing allow on a non-prod server allows every tool");
+        assert!(
+            s.is_allowed("b", "x"),
+            "missing allow on a non-prod server allows every tool"
+        );
         assert!(!s.is_allowed("nope", "x"));
     }
 

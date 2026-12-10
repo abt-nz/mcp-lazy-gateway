@@ -117,7 +117,10 @@ fn import_claude_writes_a_loadable_config_and_prints_only_names_and_hosts() {
     assert_eq!(mode, 0o600);
     // the gateway's own loader accepts the result
     let snap = config::load(&target, None).unwrap();
-    assert_eq!(snap.config.servers["docs"].allow, Some(vec!["*".to_string()]));
+    assert_eq!(
+        snap.config.servers["docs"].allow,
+        Some(vec!["*".to_string()])
+    );
     assert!(
         snap.is_allowed("docs", "anything"),
         "imported non-prod servers allow every tool"
