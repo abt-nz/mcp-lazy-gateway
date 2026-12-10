@@ -56,13 +56,7 @@ impl Lock {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)
-            .map_err(|e| {
-                format!(
-                    "cannot open the lock file {}: {}",
-                    path.display(),
-                    e.kind()
-                )
-            })?;
+            .map_err(|e| format!("cannot open the lock file {}: {}", path.display(), e.kind()))?;
         loop {
             // SAFETY: the descriptor is valid for the life of `file`.
             let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
@@ -206,7 +200,6 @@ fn edit(
         .ok_or_else(|| unknown_server(server, &cfg))?;
 
     let mut deny = before.deny.clone();
-    let mut allow = before.allow.clone();
     let mut notes = String::new();
     let mut changed: Vec<String> = Vec::new();
     match op {
@@ -237,10 +230,9 @@ fn edit(
             changed = globs.to_vec();
         }
         _ => {
-            if allow.is_none() && deny.is_empty() {
+            if before.allow.is_none() && deny.is_empty() {
                 notes.push_str(&format!("{server} has no allow or deny list; no change\n"));
             } else {
-                allow = None;
                 deny.clear();
                 changed.push("*".into());
             }

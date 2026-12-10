@@ -99,7 +99,11 @@ fn cwd_match_is_component_wise() {
     write_cfg(&t.cfg(), &profiled(&t));
     let r = start(&t, None, &t.dir("p/corp2/x"));
     let snap = r.snapshot();
-    assert_eq!(snap.profile.as_deref(), Some("corp2"), "not corp: /p/corp is no prefix of /p/corp2");
+    assert_eq!(
+        snap.profile.as_deref(),
+        Some("corp2"),
+        "not corp: /p/corp is no prefix of /p/corp2"
+    );
     assert_eq!(snap.selected_by, SelectedBy::Cwd);
     assert_eq!(snap.visible_server_names(), vec!["c", "b"]);
     let r = start(&t, None, &t.dir("p/corp"));
@@ -186,7 +190,10 @@ fn no_profiles_and_no_common_still_shows_every_server() {
     let t = Tree::new("p7-compat");
     write_cfg(&t.cfg(), &json!({"servers": servers()}));
     let r = start(&t, None, &t.dir("elsewhere"));
-    assert_eq!(r.snapshot().visible_server_names(), vec!["a", "b", "c", "docs"]);
+    assert_eq!(
+        r.snapshot().visible_server_names(),
+        vec!["a", "b", "c", "docs"]
+    );
     assert_eq!(r.snapshot().selected_by, SelectedBy::None);
 }
 
@@ -205,7 +212,10 @@ fn the_profile_is_pinned_across_reloads() {
     ]);
     std::thread::sleep(Duration::from_millis(20));
     write_cfg(&t.cfg(), &v);
-    assert!(matches!(r.reload_if_changed().unwrap(), Reload::Reloaded(_)));
+    assert!(matches!(
+        r.reload_if_changed().unwrap(),
+        Reload::Reloaded(_)
+    ));
     let snap = r.snapshot();
     assert_eq!(snap.profile.as_deref(), Some("corp"));
     assert_eq!(snap.selected_by, SelectedBy::Cwd);
@@ -223,7 +233,10 @@ fn the_profile_is_pinned_across_reloads() {
     assert_eq!(r.snapshot().profile, None);
     std::thread::sleep(Duration::from_millis(20));
     write_cfg(&t.cfg(), &profiled(&t));
-    assert!(matches!(r.reload_if_changed().unwrap(), Reload::Reloaded(_)));
+    assert!(matches!(
+        r.reload_if_changed().unwrap(),
+        Reload::Reloaded(_)
+    ));
     assert_eq!(r.snapshot().profile, None);
     assert_eq!(r.snapshot().visible_server_names(), vec!["c"]);
 }
@@ -260,7 +273,12 @@ fn the_binary_selects_by_cwd_and_records_it_in_the_genesis() {
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("audit-"))
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("audit-")
+        })
         .expect("audit file");
     let text = std::fs::read_to_string(file).unwrap();
     let g: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
@@ -341,9 +359,18 @@ fn deny_edits_only_the_list_keeps_mode_and_is_audited() {
     let o = policy(&cfg, &state, &["deny", "docs", "delete_*", "purge"]);
     let (out, err) = (s(&o.stdout), s(&o.stderr));
     assert!(o.status.success(), "{err}");
-    assert!(out.contains(r#"before: allow (not set: every tool) deny ["drop_*"]"#), "{out}");
-    assert!(out.contains(r#"after:  allow (not set: every tool) deny ["drop_*", "delete_*", "purge"]"#), "{out}");
-    assert!(!out.contains("canary-pr7") && !err.contains("canary-pr7"), "{out}{err}");
+    assert!(
+        out.contains(r#"before: allow (not set: every tool) deny ["drop_*"]"#),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#"after:  allow (not set: every tool) deny ["drop_*", "delete_*", "purge"]"#),
+        "{out}"
+    );
+    assert!(
+        !out.contains("canary-pr7") && !err.contains("canary-pr7"),
+        "{out}{err}"
+    );
 
     let v = read_json(&cfg);
     let mut expect = original.clone();
@@ -353,7 +380,10 @@ fn deny_edits_only_the_list_keeps_mode_and_is_audited() {
     assert_eq!(mode, 0o600);
     let lock = d.path("servers.json.lock");
     assert!(lock.is_file(), "the sibling lock file is used");
-    assert_eq!(std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let snap = config::load(&cfg, Some("p")).unwrap();
     assert!(!snap.is_allowed("docs", "delete_all"));
     assert!(snap.is_allowed("docs", "get_page"));
@@ -363,7 +393,10 @@ fn deny_edits_only_the_list_keeps_mode_and_is_audited() {
     assert_eq!(files.len(), 1);
     let text = std::fs::read_to_string(&files[0]).unwrap();
     assert!(!text.contains("canary-pr7"));
-    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["data"]["source"], "cli");
     assert_eq!(lines[0]["data"]["profile"], Value::Null);
@@ -430,7 +463,10 @@ fn undeny_reset_and_errors() {
     let o = policy(&cfg, &state, &["reset", "a"]);
     assert!(o.status.success(), "{}", s(&o.stderr));
     let out = s(&o.stdout);
-    assert!(out.contains(r#"after:  allow (not set: every tool) deny []"#), "{out}");
+    assert!(
+        out.contains(r#"after:  allow (not set: every tool) deny []"#),
+        "{out}"
+    );
     let a = read_json(&cfg)["servers"]["a"].clone();
     assert!(a.get("allow").is_none() && a.get("deny").is_none(), "{a}");
     assert_eq!(a["command"], "example-cmd");
@@ -484,7 +520,10 @@ fn an_edit_waits_for_the_lock() {
         .spawn()
         .unwrap();
     std::thread::sleep(Duration::from_millis(700));
-    assert!(child.try_wait().unwrap().is_none(), "the edit waits while the lock is held");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the edit waits while the lock is held"
+    );
     assert!(read_json(&cfg)["servers"]["b"].get("deny").is_none());
     drop(lock);
     let st = child.wait().unwrap();
@@ -522,7 +561,14 @@ fn import_claude_as_and_profile() {
         args.extend(extra.iter().map(|a| a.to_string()));
         Command::new(BIN).args(&args).output().unwrap()
     };
-    let o = run(&["--server", "sessions", "--as", "sessions-corp", "--profile", "corp"]);
+    let o = run(&[
+        "--server",
+        "sessions",
+        "--as",
+        "sessions-corp",
+        "--profile",
+        "corp",
+    ]);
     assert!(o.status.success(), "{}", s(&o.stderr));
     let v = read_json(&target);
     assert_eq!(v["servers"]["sessions-corp"]["allow"], json!(["*"]));

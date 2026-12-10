@@ -628,7 +628,8 @@ mod tests {
             log,
         )
         .unwrap();
-        a.policy_edit("docs", "deny", &["drop_*".to_string()]).unwrap();
+        a.policy_edit("docs", "deny", &["drop_*".to_string()])
+            .unwrap();
         let text = std::fs::read_to_string(a.path()).unwrap();
         assert_eq!(verify_text(&text), Ok(2));
         let g: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();

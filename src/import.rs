@@ -305,15 +305,12 @@ pub fn run(opts: &ImportOpts) -> Result<String, String> {
                     available.keys().cloned().collect::<Vec<_>>().join(", ")
                 }
             )),
-            Some((scope, v)) => match convert(
-                name,
-                opts.as_name.as_deref().unwrap_or(name),
-                scope,
-                v,
-            ) {
-                Ok(i) => imported.push(i),
-                Err(e) => errors.push(e),
-            },
+            Some((scope, v)) => {
+                match convert(name, opts.as_name.as_deref().unwrap_or(name), scope, v) {
+                    Ok(i) => imported.push(i),
+                    Err(e) => errors.push(e),
+                }
+            }
         }
     }
 
@@ -564,7 +561,10 @@ mod tests {
         assert!(out.contains("extended profile corp"), "{out}");
         assert!(out.contains("already listed"), "{out}");
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
-        assert_eq!(v["profiles"]["corp"]["servers"], json!(["docs", "local-one"]));
+        assert_eq!(
+            v["profiles"]["corp"]["servers"],
+            json!(["docs", "local-one"])
+        );
         assert_eq!(v["profiles"]["corp"]["projects"], json!([canon]));
         let _ = std::fs::remove_dir_all(dir);
     }

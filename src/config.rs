@@ -502,8 +502,7 @@ impl Snapshot {
             .profile
             .as_deref()
             .and_then(|p| self.config.profiles.get(p));
-        if profile.is_none() && self.config.profiles.is_empty() && self.config.common.is_empty()
-        {
+        if profile.is_none() && self.config.profiles.is_empty() && self.config.common.is_empty() {
             return self.config.servers.keys().map(String::as_str).collect();
         }
         let mut seen = BTreeSet::new();
@@ -853,7 +852,10 @@ mod tests {
         let s = parse(t, None).unwrap();
         assert!(s.is_allowed("a", "get_x"));
         assert!(!s.is_allowed("a", "del_x"));
-        assert!(s.is_allowed("b", "anything"), "missing allow on prod = every tool");
+        assert!(
+            s.is_allowed("b", "anything"),
+            "missing allow on prod = every tool"
+        );
     }
 
     #[test]
@@ -885,15 +887,37 @@ mod tests {
         let s = sel("/nonexistent-mlg/p/corp");
         assert_eq!(s.profile.as_deref(), Some("corp"));
         assert_eq!(s.selected_by, SelectedBy::Cwd);
-        assert_eq!(s.matched_project.as_deref(), Some("/nonexistent-mlg/p/corp"));
-        assert_eq!(sel("/nonexistent-mlg/p/corp/x/y").profile.as_deref(), Some("corp"));
-        assert_eq!(sel("/nonexistent-mlg/p/corp2/x").profile.as_deref(), Some("other"));
-        assert_eq!(sel("/nonexistent-mlg/p/corp/sub/z").profile.as_deref(), Some("deep"));
-        assert_eq!(sel("/nonexistent-mlg/p/corp/./sub/../sub").profile.as_deref(), Some("deep"));
+        assert_eq!(
+            s.matched_project.as_deref(),
+            Some("/nonexistent-mlg/p/corp")
+        );
+        assert_eq!(
+            sel("/nonexistent-mlg/p/corp/x/y").profile.as_deref(),
+            Some("corp")
+        );
+        assert_eq!(
+            sel("/nonexistent-mlg/p/corp2/x").profile.as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            sel("/nonexistent-mlg/p/corp/sub/z").profile.as_deref(),
+            Some("deep")
+        );
+        assert_eq!(
+            sel("/nonexistent-mlg/p/corp/./sub/../sub")
+                .profile
+                .as_deref(),
+            Some("deep")
+        );
         let none = sel("/nonexistent-mlg/p/cor");
         assert_eq!(none, Selection::none());
         // the flag wins over the working directory
-        let f = select_profile(&cfg, Some("other"), Some(Path::new("/nonexistent-mlg/p/corp"))).unwrap();
+        let f = select_profile(
+            &cfg,
+            Some("other"),
+            Some(Path::new("/nonexistent-mlg/p/corp")),
+        )
+        .unwrap();
         assert_eq!(f.profile.as_deref(), Some("other"));
         assert_eq!(f.selected_by, SelectedBy::Flag);
         assert_eq!(f.matched_project, None);
@@ -910,7 +934,10 @@ mod tests {
         let rel = r#"{"servers":{},"profiles":{"x":{"projects":["rel/path"]}}}"#;
         assert!(parse(rel, None).is_err());
         let common = r#"{"servers":{},"common":["ghost"]}"#;
-        assert!(parse(common, None).unwrap_err().to_string().contains("ghost"));
+        assert!(parse(common, None)
+            .unwrap_err()
+            .to_string()
+            .contains("ghost"));
     }
 
     #[test]
@@ -924,7 +951,10 @@ mod tests {
         assert!(!none.is_allowed("a", "y"));
         let p = parse(t, Some("p")).unwrap();
         assert_eq!(p.visible_server_names(), vec!["c", "a"]);
-        assert!(!p.is_allowed("c", "x"), "override of a common server applies");
+        assert!(
+            !p.is_allowed("c", "x"),
+            "override of a common server applies"
+        );
         // common alone, no profiles: only common
         let c = r#"{"servers":{"a":{"transport":"stdio","command":"c"},"b":{"transport":"stdio","command":"c"}},"common":["b"]}"#;
         assert_eq!(parse(c, None).unwrap().visible_server_names(), vec!["b"]);

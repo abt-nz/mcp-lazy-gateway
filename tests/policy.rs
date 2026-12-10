@@ -183,4 +183,3 @@ fn prod_glob_in_deny_ok_and_exact_allow_ok() {
 fn non_prod_glob_in_allow_is_fine() {
     assert!(one(r#","allow":["get_*"]"#).is_allowed("s", "get_a"));
 }
-
