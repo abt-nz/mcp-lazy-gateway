@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 use mcp_lazy_gateway::config::{load, ConfigError, Snapshot};
-use mcp_lazy_gateway::policy::{glob_match, prod_allow_missing};
+use mcp_lazy_gateway::policy::glob_match;
 
 fn snap(servers: &str, profiles: &str, profile: Option<&str>) -> Result<Snapshot, ConfigError> {
     let d = TmpDir::new("pol");
@@ -29,10 +29,12 @@ fn missing_allow_allows_all_on_non_prod_empty_allow_denies_all() {
 }
 
 #[test]
-fn missing_allow_on_prod_denies_all() {
+fn missing_allow_on_prod_allows_all_prod_is_a_label() {
     let s = one(r#","prod":true"#);
-    assert!(!s.is_allowed("s", "anything"));
-    assert!(prod_allow_missing(s.server("s").unwrap(), &[]).is_empty());
+    assert!(s.is_allowed("s", "anything"));
+    let d = one(r#","prod":true,"deny":["delete_*"]"#);
+    assert!(d.is_allowed("s", "get_x"));
+    assert!(!d.is_allowed("s", "delete_x"));
 }
 
 #[test]
@@ -162,11 +164,11 @@ fn server_outside_profile_is_denied() {
 }
 
 #[test]
-fn prod_glob_in_allow_is_load_error() {
+fn prod_glob_in_allow_is_fine() {
     for g in ["get_*", "*", "get_?"] {
         let extra = format!(r#","prod":true,"allow":["{g}"]"#);
-        let r = snap(&format!(r#"{{"s":{}}}"#, http(&extra)), "", None);
-        assert!(r.is_err(), "prod allow glob {g:?} must be a load error");
+        let s = snap(&format!(r#"{{"s":{}}}"#, http(&extra)), "", None).unwrap();
+        assert!(s.is_allowed("s", "get_a"), "prod allow glob {g:?}");
     }
 }
 
@@ -180,25 +182,4 @@ fn prod_glob_in_deny_ok_and_exact_allow_ok() {
 #[test]
 fn non_prod_glob_in_allow_is_fine() {
     assert!(one(r#","allow":["get_*"]"#).is_allowed("s", "get_a"));
-}
-
-#[test]
-fn prod_allow_entries_missing_from_tool_list_are_reported() {
-    let s = one(r#","prod":true,"allow":["get_invoice","list_invoices","gone"]"#);
-    let srv = s.server("s").unwrap();
-    let tools: Vec<String> = ["get_invoice", "list_invoices", "extra"]
-        .map(String::from)
-        .to_vec();
-    assert_eq!(prod_allow_missing(srv, &tools), vec!["gone"]);
-    assert_eq!(prod_allow_missing(srv, &[]).len(), 3);
-    let all: Vec<String> = ["get_invoice", "list_invoices", "gone"]
-        .map(String::from)
-        .to_vec();
-    assert!(prod_allow_missing(srv, &all).is_empty());
-}
-
-#[test]
-fn non_prod_allow_missing_is_not_reported() {
-    let s = one(r#","allow":["gone"]"#);
-    assert!(prod_allow_missing(s.server("s").unwrap(), &[]).is_empty());
 }

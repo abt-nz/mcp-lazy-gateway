@@ -1,9 +1,9 @@
 //! Tool policy: glob matching and the effective permission of a call.
 //!
 //! Effective permission = the server policy allows AND the profile override allows.
-//! Deny beats allow. A missing server `allow` allows every tool of a non-prod server and
-//! nothing of a prod server; a present one (even empty) allows exactly what it lists.
-//! A profile override can only narrow, never widen, so a prod server cannot be widened.
+//! Deny beats allow. A missing server `allow` allows every tool, prod or not (`prod` is a
+//! label only); a present one (even empty) allows exactly what it lists.
+//! A profile override can only narrow, never widen.
 
 use crate::config::{Override, ServerConfig};
 
@@ -51,7 +51,7 @@ pub fn matches_any(patterns: &[String], tool: &str) -> bool {
 pub fn is_allowed(server: &ServerConfig, ov: Option<&Override>, tool: &str) -> bool {
     let allowed = match &server.allow {
         Some(list) => matches_any(list, tool),
-        None => !server.prod,
+        None => true,
     };
     if !allowed || matches_any(&server.deny, tool) {
         return false;
@@ -69,21 +69,6 @@ pub fn is_allowed(server: &ServerConfig, ov: Option<&Override>, tool: &str) -> b
         }
     }
     true
-}
-
-/// For a prod server: allow entries that are not present in the given tool list
-/// (for a later warning). Empty for non-prod servers.
-pub fn prod_allow_missing<'a>(server: &'a ServerConfig, tools: &[String]) -> Vec<&'a str> {
-    if !server.prod {
-        return Vec::new();
-    }
-    server
-        .allow
-        .iter()
-        .flatten()
-        .filter(|a| !tools.iter().any(|t| t == *a))
-        .map(String::as_str)
-        .collect()
 }
 
 #[cfg(test)]
@@ -170,11 +155,12 @@ mod tests {
     }
 
     #[test]
-    fn prod_missing_entries() {
-        let s = server(&["a", "b"], &[], true);
-        let tools = vec!["a".to_string(), "c".to_string()];
-        assert_eq!(prod_allow_missing(&s, &tools), vec!["b"]);
-        let np = server(&["a", "b"], &[], false);
-        assert!(prod_allow_missing(&np, &tools).is_empty());
+    fn missing_allow_allows_everything_prod_or_not() {
+        for prod in [false, true] {
+            let mut s = server(&[], &["drop_*"], prod);
+            s.allow = None;
+            assert!(is_allowed(&s, None, "anything"), "prod={prod}");
+            assert!(!is_allowed(&s, None, "drop_x"), "prod={prod}");
+        }
     }
 }

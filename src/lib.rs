@@ -11,6 +11,7 @@ pub mod import;
 pub mod log;
 pub mod logview;
 pub mod policy;
+pub mod policycli;
 pub mod registry;
 pub mod scrub;
 pub mod server;

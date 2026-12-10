@@ -6,13 +6,15 @@
 //! 3. `projects.<project dir>.mcpServers` of the Claude config file (local scope).
 //!
 //! Only `type: http` / `streamable-http` entries are copied: the url and the static headers.
-//! A new server gets `allow: ["*"]` (every tool), or with `prod` the flag `prod: true` and an
-//! empty `allow` (nothing until the operator lists exact tool names). `--force` on an existing
-//! server replaces url and headers only and keeps its policy.
-//! Only the `servers` section of the target is edited; everything else is kept (the file is
-//! rewritten as pretty JSON with sorted keys). The result must pass the gateway's own config
-//! validation before it replaces the file, which is written through a 0600 temp file in the
-//! same directory, fsynced and renamed. Output names servers and hosts only.
+//! A new server gets `allow: ["*"]` (every tool). `--force` on an existing server replaces
+//! url and headers only and keeps its policy. `--as` stores a single server under another
+//! name; `--profile` creates or extends that profile with the servers and the canonical
+//! `--project` path.
+//! Only the `servers` section (and with `--profile` that profile) of the target is edited;
+//! everything else is kept (the file is rewritten as pretty JSON with sorted keys). The
+//! result must pass the gateway's own config validation before it replaces the file, which
+//! is written through a 0600 temp file in the same directory, fsynced and renamed. Output
+//! names servers and hosts only.
 
 use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions};
@@ -36,8 +38,10 @@ pub struct ImportOpts {
     /// The gateway config to edit (created if missing).
     pub config: PathBuf,
     pub force: bool,
-    /// Mark new servers `prod: true` with an empty `allow`.
-    pub prod: bool,
+    /// Store the (single) server under this name in servers.json.
+    pub as_name: Option<String>,
+    /// Create or extend this profile with the servers and the canonical project path.
+    pub profile: Option<String>,
 }
 
 #[derive(Debug)]
@@ -113,7 +117,8 @@ fn collect(
 
 const VAR_HINT: &str = "contains an unexpanded ${VAR} reference; Claude Code fills it from its environment and the gateway does not, so move this server into servers.json by hand";
 
-fn convert(name: &str, scope: &str, v: &Value) -> Result<Imported, String> {
+/// `name` is the registration's name in Claude Code, `target` the name in servers.json.
+fn convert(name: &str, target: &str, scope: &str, v: &Value) -> Result<Imported, String> {
     let kind = v.get("type").and_then(Value::as_str);
     match kind {
         Some("http") | Some("streamable-http") => {}
@@ -140,9 +145,9 @@ fn convert(name: &str, scope: &str, v: &Value) -> Result<Imported, String> {
             })
         }
     }
-    if !config::valid_name(name) {
+    if !config::valid_name(target) {
         return Err(format!(
-            "server name {name:?} is not valid in servers.json (lower-case letters, digits, '_' and '-', at most 64, starting with a letter or digit)"
+            "server name {target:?} is not valid in servers.json (lower-case letters, digits, '_' and '-', at most 64, starting with a letter or digit); pick another with --as"
         ));
     }
     let url = v
@@ -177,7 +182,7 @@ fn convert(name: &str, scope: &str, v: &Value) -> Result<Imported, String> {
         }
     }
     Ok(Imported {
-        name: name.to_string(),
+        name: target.to_string(),
         url: url.to_string(),
         headers,
     })
@@ -206,7 +211,7 @@ fn load_target(path: &Path) -> Result<Value, String> {
 }
 
 /// Write `text` to `path` through a 0600 O_EXCL temp file in the same directory, fsync, rename.
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
@@ -252,6 +257,33 @@ pub fn run(opts: &ImportOpts) -> Result<String, String> {
     if opts.servers.is_empty() {
         return Err("name at least one server with --server".into());
     }
+    if opts.as_name.is_some() && opts.servers.len() != 1 {
+        return Err("--as renames one server: name exactly one --server".into());
+    }
+    if let Some(p) = &opts.profile {
+        if !config::valid_name(p) {
+            return Err(format!(
+                "profile name {p:?} is not valid (lower-case letters, digits, '_' and '-', at most 64, starting with a letter or digit)"
+            ));
+        }
+    }
+    // The profile records the project as the canonical path the gateway compares with.
+    let project_path = match &opts.profile {
+        None => None,
+        Some(_) => Some(
+            std::fs::canonicalize(&opts.project)
+                .map_err(|e| {
+                    format!(
+                        "cannot resolve --project {}: {}",
+                        opts.project.display(),
+                        e.kind()
+                    )
+                })?
+                .to_str()
+                .ok_or("the --project path is not valid UTF-8")?
+                .to_string(),
+        ),
+    };
     let claude = read_json(&opts.claude_config)?;
     let available = collect(&claude, &opts.project)?;
 
@@ -273,10 +305,12 @@ pub fn run(opts: &ImportOpts) -> Result<String, String> {
                     available.keys().cloned().collect::<Vec<_>>().join(", ")
                 }
             )),
-            Some((scope, v)) => match convert(name, scope, v) {
-                Ok(i) => imported.push(i),
-                Err(e) => errors.push(e),
-            },
+            Some((scope, v)) => {
+                match convert(name, opts.as_name.as_deref().unwrap_or(name), scope, v) {
+                    Ok(i) => imported.push(i),
+                    Err(e) => errors.push(e),
+                }
+            }
         }
     }
 
@@ -353,12 +387,7 @@ pub fn run(opts: &ImportOpts) -> Result<String, String> {
                 if !headers.is_empty() {
                     e.insert("headers".into(), Value::Object(headers));
                 }
-                if opts.prod {
-                    e.insert("prod".into(), json!(true));
-                    e.insert("allow".into(), json!([]));
-                } else {
-                    e.insert("allow".into(), json!(["*"]));
-                }
+                e.insert("allow".into(), json!(["*"]));
                 servers.insert(i.name.clone(), Value::Object(e));
                 "imported"
             }
@@ -367,6 +396,41 @@ pub fn run(opts: &ImportOpts) -> Result<String, String> {
             "{verb} {} (host {host}, {} header(s))\n",
             i.name,
             i.headers.len()
+        ));
+    }
+
+    if let (Some(pname), Some(project)) = (&opts.profile, &project_path) {
+        let profiles = obj
+            .entry("profiles")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| "\"profiles\" in the config is not an object".to_string())?;
+        let created = !profiles.contains_key(pname);
+        let p = profiles
+            .entry(pname.clone())
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| format!("profile {pname:?} in the config is not an object"))?;
+        let mut added = Vec::new();
+        for i in &imported {
+            if push_unique(p, "servers", &i.name)? {
+                added.push(i.name.clone());
+            }
+        }
+        let project_added = push_unique(p, "projects", project)?;
+        report.push_str(&format!(
+            "{} profile {pname}: servers added: {}; project {}\n",
+            if created { "created" } else { "extended" },
+            if added.is_empty() {
+                "(none)".to_string()
+            } else {
+                added.join(", ")
+            },
+            if project_added {
+                format!("{project} added")
+            } else {
+                format!("{project} already listed")
+            }
         ));
     }
 
@@ -380,12 +444,25 @@ pub fn run(opts: &ImportOpts) -> Result<String, String> {
 
     write_atomic(&opts.config, &text).map_err(|e| scrubber.scrub(&e))?;
     report.push_str(&format!("wrote {}\n", opts.config.display()));
-    report.push_str(if opts.prod {
-        "new servers are prod with an empty allow list: every tool is denied until you list exact tool names in `allow`\n"
-    } else {
-        "new servers allow every tool (`allow: [\"*\"]`); narrow it with `allow` / `deny` if needed\n"
-    });
+    report.push_str(
+        "new servers allow every tool (`allow: [\"*\"]`); narrow it with `mcp-lazy-gateway policy deny` if needed\n",
+    );
     Ok(report)
+}
+
+/// Append `value` to the string array `key` of `obj` (created if missing) unless present.
+/// `Ok(true)` if it was added.
+fn push_unique(obj: &mut Map<String, Value>, key: &str, value: &str) -> Result<bool, String> {
+    let arr = obj
+        .entry(key.to_string())
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| format!("\"{key}\" of the profile is not an array"))?;
+    if arr.iter().any(|v| v.as_str() == Some(value)) {
+        return Ok(false);
+    }
+    arr.push(Value::String(value.to_string()));
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -413,7 +490,8 @@ mod tests {
             servers: servers.iter().map(|s| s.to_string()).collect(),
             config: dir.join("cfg").join("servers.json"),
             force: false,
-            prod: false,
+            as_name: None,
+            profile: None,
         }
     }
 
@@ -442,18 +520,53 @@ mod tests {
     }
 
     #[test]
-    fn prod_flag_marks_new_servers_prod_with_empty_allow() {
-        let dir = tmp("prod");
+    fn as_renames_a_single_server() {
+        let dir = tmp("as");
         let claude = sample(&dir);
-        let mut o = opts(&dir, claude, &["docs"]);
-        o.prod = true;
+        let mut o = opts(&dir, claude.clone(), &["docs"]);
+        o.as_name = Some("docs-corp".into());
         let out = run(&o).unwrap();
-        assert!(out.contains("prod with an empty allow list"), "{out}");
+        assert!(out.contains("imported docs-corp"), "{out}");
         let cfg: Config =
             serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
-        cfg.validate().unwrap();
-        assert!(cfg.servers["docs"].prod);
-        assert_eq!(cfg.servers["docs"].allow, Some(Vec::new()));
+        assert!(cfg.servers.contains_key("docs-corp"));
+        assert!(!cfg.servers.contains_key("docs"));
+        let mut two = opts(&dir, claude.clone(), &["docs", "local-one"]);
+        two.as_name = Some("x".into());
+        assert!(run(&two).unwrap_err().contains("exactly one"));
+        let mut bad = opts(&dir, claude, &["docs"]);
+        bad.as_name = Some("Bad Name".into());
+        assert!(run(&bad).unwrap_err().contains("not valid"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn profile_is_created_then_extended_with_the_canonical_project() {
+        let dir = tmp("profile");
+        let claude = sample(&dir);
+        let mut o = opts(&dir, claude.clone(), &["docs"]);
+        o.profile = Some("corp".into());
+        let out = run(&o).unwrap();
+        assert!(out.contains("created profile corp"), "{out}");
+        let canon = std::fs::canonicalize(dir.join("proj"))
+            .unwrap()
+            .display()
+            .to_string();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
+        assert_eq!(v["profiles"]["corp"]["servers"], json!(["docs"]));
+        assert_eq!(v["profiles"]["corp"]["projects"], json!([canon]));
+        let mut o2 = opts(&dir, claude, &["local-one"]);
+        o2.profile = Some("corp".into());
+        let out = run(&o2).unwrap();
+        assert!(out.contains("extended profile corp"), "{out}");
+        assert!(out.contains("already listed"), "{out}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
+        assert_eq!(
+            v["profiles"]["corp"]["servers"],
+            json!(["docs", "local-one"])
+        );
+        assert_eq!(v["profiles"]["corp"]["projects"], json!([canon]));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
