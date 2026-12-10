@@ -210,10 +210,14 @@ never extended by progress.
 
 - `mcp_servers` and `mcp_tools` return JSON. Text that a child wrote (descriptions, instructions, names) appears
   only inside JSON string fields, with length caps.
-- `mcp_call` returns the child's content blocks, `structuredContent` and `isError` **unmodified**, preceded by one
+- `mcp_call` returns the child's content blocks and `isError` **unmodified**, preceded by one
   gateway-written text block: server name, configured description, a PROD marker, the sentence that the content
   below is untrusted output of that server, and a **random per-response nonce**. The same label is in `_meta`.
   A child cannot know the nonce, so text in the output that imitates the label is recognisable as forged.
+- When the child returns `structuredContent`, the gateway returns
+  `{"gateway": {"label": <the same label>, "meta": {...}}, "result": <the child's structuredContent, unmodified>}`.
+  Claude Code shows the model only `structuredContent` when it is present, so the label has to travel inside it.
+  `mcp_call` declares no `outputSchema`, so this wrapping breaks no schema.
 - Every gateway error carries the server name and description. Errors are of two classes: `gateway` (refused or
   failed before anything was sent: policy, validation, queue, header command, unknown server or tool) and
   `transport` (connect failed, or the call was sent and the transport failed).

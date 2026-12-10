@@ -895,7 +895,12 @@ impl Gateway {
                 let mut res = Map::new();
                 res.insert("content".into(), Value::Array(content));
                 if let Some(sc) = v.get("structuredContent") {
-                    res.insert("structuredContent".into(), sc.clone());
+                    // Claude Code shows only structuredContent when it is present, so the label
+                    // must travel inside it: the child's value is nested unmodified under "result".
+                    res.insert(
+                        "structuredContent".into(),
+                        json!({ "gateway": { "label": &label, "meta": meta_entry.clone() }, "result": sc }),
+                    );
                 }
                 if let Some(ie) = v.get("isError") {
                     res.insert("isError".into(), ie.clone());
