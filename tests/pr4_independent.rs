@@ -469,8 +469,9 @@ fn readme_annotated_example_loads_with_the_real_loader_for_every_profile() {
     let s = load_text(&ex, Some("project-b")).unwrap();
     assert!(s.is_allowed("local-tools", "anything"));
     assert!(!s.is_allowed("local-tools", "delete_all"));
-    // profiles exist: a profile is required
-    assert!(load_text(&ex, None).is_err());
+    // no profile selected: only the common servers
+    let s = load_text(&ex, None).unwrap();
+    assert_eq!(s.visible_server_names(), vec!["local-tools"]);
 }
 
 #[test]

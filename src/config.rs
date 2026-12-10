@@ -150,8 +150,8 @@ pub struct ServerConfig {
     pub tool_timeouts: BTreeMap<String, u64>,
     #[serde(default)]
     pub prod: bool,
-    /// Tool allow list. Missing: every tool of a non-prod server, nothing of a prod server.
-    /// Present (even empty): exactly what it lists.
+    /// Tool allow list. Missing: every tool (prod or not). Present (even empty): exactly
+    /// what it lists.
     #[serde(default)]
     pub allow: Option<Vec<String>>,
     #[serde(default)]
@@ -176,6 +176,10 @@ pub struct Override {
 pub struct Profile {
     #[serde(default)]
     pub servers: Vec<String>,
+    /// Absolute project directories; a gateway started inside one of them (without
+    /// `--profile`) selects this profile.
+    #[serde(default)]
+    pub projects: Vec<String>,
     #[serde(default)]
     pub overrides: BTreeMap<String, Override>,
 }
@@ -185,6 +189,9 @@ pub struct Profile {
 pub struct Config {
     #[serde(default)]
     pub servers: BTreeMap<String, ServerConfig>,
+    /// Servers visible in every profile and when no profile is selected.
+    #[serde(default)]
+    pub common: Vec<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
 }
@@ -241,6 +248,15 @@ impl Config {
             validate_server(name, s)
                 .map_err(|e| ConfigError::Invalid(format!("server {name:?}: {e}")))?;
         }
+        for sn in &self.common {
+            if !self.servers.contains_key(sn) {
+                return Err(ConfigError::Invalid(format!(
+                    "common refers to unknown server {sn:?}"
+                )));
+            }
+        }
+        // canonical project path -> (profile, path as written)
+        let mut projects: BTreeMap<PathBuf, (&str, &str)> = BTreeMap::new();
         for (pname, p) in &self.profiles {
             if !valid_name(pname) {
                 return Err(ConfigError::Invalid(format!(
@@ -255,10 +271,29 @@ impl Config {
                 }
             }
             for sn in p.overrides.keys() {
-                if !p.servers.contains(sn) {
+                if !p.servers.contains(sn) && !self.common.contains(sn) {
                     return Err(ConfigError::Invalid(format!(
-                        "profile {pname:?} overrides server {sn:?} that is not in its servers list"
+                        "profile {pname:?} overrides server {sn:?} that is neither in its servers list nor in common"
                     )));
+                }
+            }
+            for proj in &p.projects {
+                if !proj.starts_with('/') {
+                    return Err(ConfigError::Invalid(format!(
+                        "profile {pname:?}: project {proj:?} must be an absolute path"
+                    )));
+                }
+                let key = project_key(Path::new(proj));
+                match projects.get(&key) {
+                    Some((other, other_path)) if *other != pname.as_str() => {
+                        return Err(ConfigError::Invalid(format!(
+                            "project {proj:?} of profile {pname:?} is the same directory as {other_path:?} of profile {other:?}; a project belongs to one profile"
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        projects.insert(key, (pname.as_str(), proj.as_str()));
+                    }
                 }
             }
         }
@@ -314,14 +349,126 @@ fn validate_server(name: &str, s: &ServerConfig) -> Result<(), String> {
     if s.timeout_s == Some(0) || s.tool_timeouts.values().any(|t| *t == 0) {
         return Err("timeouts must be positive".into());
     }
-    if s.prod {
-        if let Some(g) = s.allow.iter().flatten().find(|a| policy::has_glob(a)) {
-            return Err(format!(
-                "prod server: allow entries must be exact tool names, got glob {g:?}"
-            ));
+    Ok(())
+}
+
+/// Resolve `.` and `..` and drop repeated separators without touching the filesystem.
+pub fn normalize_lexically(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `..` of the root is the root
+                if !out.pop() && !out.has_root() {
+                    out.push(c.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
-    Ok(())
+    out
+}
+
+/// The form a project path or a working directory is compared in: canonical (symlinks
+/// resolved) when the path exists, otherwise lexically normalized.
+pub fn project_key(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| normalize_lexically(p))
+}
+
+/// How the active profile was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedBy {
+    /// `--profile`.
+    Flag,
+    /// The working directory is inside one of the profile's `projects`.
+    Cwd,
+    /// No profile: only `common` servers (every server if the config has neither
+    /// profiles nor `common`).
+    None,
+}
+
+impl SelectedBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SelectedBy::Flag => "flag",
+            SelectedBy::Cwd => "cwd",
+            SelectedBy::None => "none",
+        }
+    }
+}
+
+/// The profile chosen at startup. It is pinned: a reload never selects again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub profile: Option<String>,
+    pub selected_by: SelectedBy,
+    /// The `projects` entry (as written in the config) that matched the working directory.
+    pub matched_project: Option<String>,
+}
+
+impl Selection {
+    pub fn none() -> Self {
+        Self {
+            profile: None,
+            selected_by: SelectedBy::None,
+            matched_project: None,
+        }
+    }
+}
+
+/// Choose the profile: `flag` if given; else the profile with the longest `projects` entry
+/// that contains `cwd` (component-wise, both sides canonicalized); else no profile.
+pub fn select_profile(
+    config: &Config,
+    flag: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<Selection, ConfigError> {
+    if let Some(p) = flag {
+        if config.profiles.is_empty() {
+            return Err(ConfigError::Profile(format!(
+                "profile {p:?} requested but the config defines no profiles"
+            )));
+        }
+        if !config.profiles.contains_key(p) {
+            let names: Vec<&str> = config.profiles.keys().map(String::as_str).collect();
+            return Err(ConfigError::Profile(format!(
+                "unknown profile {p:?}; available profiles: {}",
+                names.join(", ")
+            )));
+        }
+        return Ok(Selection {
+            profile: Some(p.to_string()),
+            selected_by: SelectedBy::Flag,
+            matched_project: None,
+        });
+    }
+    let Some(cwd) = cwd else {
+        return Ok(Selection::none());
+    };
+    let here = project_key(cwd);
+    let mut best: Option<(usize, &str, &str)> = None;
+    for (pname, p) in &config.profiles {
+        for proj in &p.projects {
+            let key = project_key(Path::new(proj));
+            if !here.starts_with(&key) {
+                continue;
+            }
+            let depth = key.components().count();
+            if best.is_none_or(|(d, _, _)| depth > d) {
+                best = Some((depth, pname.as_str(), proj.as_str()));
+            }
+        }
+    }
+    Ok(match best {
+        Some((_, pname, proj)) => Selection {
+            profile: Some(pname.to_string()),
+            selected_by: SelectedBy::Cwd,
+            matched_project: Some(proj.to_string()),
+        },
+        None => Selection::none(),
+    })
 }
 
 /// Identity of a config file version: (mtime_ns, size, inode).
@@ -337,29 +484,36 @@ pub struct ChangeKey {
 pub struct Snapshot {
     pub config: Config,
     pub profile: Option<String>,
+    /// How the (pinned) profile was chosen at startup.
+    pub selected_by: SelectedBy,
+    /// The matched `projects` entry when `selected_by` is `Cwd`.
+    pub matched_project: Option<String>,
     pub key: ChangeKey,
     /// Hex SHA-256 of the config file text this snapshot was parsed from.
     pub hash: String,
 }
 
 impl Snapshot {
-    /// Names of servers visible in the active profile (all servers if no profiles exist).
+    /// Names of servers visible in the active profile: `common` plus the profile's
+    /// servers; without a profile only `common`. A config that defines neither profiles nor
+    /// `common` exposes every server.
     pub fn visible_server_names(&self) -> Vec<&str> {
-        match self
+        let profile = self
             .profile
             .as_deref()
-            .and_then(|p| self.config.profiles.get(p))
+            .and_then(|p| self.config.profiles.get(p));
+        if profile.is_none() && self.config.profiles.is_empty() && self.config.common.is_empty()
         {
-            Some(p) => {
-                let mut seen = BTreeSet::new();
-                p.servers
-                    .iter()
-                    .filter(|s| seen.insert(s.as_str()))
-                    .map(String::as_str)
-                    .collect()
-            }
-            None => self.config.servers.keys().map(String::as_str).collect(),
+            return self.config.servers.keys().map(String::as_str).collect();
         }
+        let mut seen = BTreeSet::new();
+        self.config
+            .common
+            .iter()
+            .chain(profile.into_iter().flat_map(|p| p.servers.iter()))
+            .filter(|s| seen.insert(s.as_str()))
+            .map(String::as_str)
+            .collect()
     }
 
     /// A server by name, only if visible in the active profile.
@@ -428,48 +582,50 @@ pub fn open_checked(path: &Path) -> Result<(File, ChangeKey), ConfigError> {
     Ok((file, key))
 }
 
-/// Resolve the active profile against a validated config.
-fn resolve_profile(config: &Config, profile: Option<&str>) -> Result<Option<String>, ConfigError> {
-    if config.profiles.is_empty() {
-        return match profile {
-            None => Ok(None),
-            Some(p) => Err(ConfigError::Profile(format!(
-                "profile {p:?} requested but the config defines no profiles"
-            ))),
-        };
-    }
-    match profile {
-        None => {
-            let names: Vec<&str> = config.profiles.keys().map(String::as_str).collect();
-            Err(ConfigError::Profile(format!(
-                "--profile is required; available profiles: {}",
-                names.join(", ")
-            )))
-        }
-        Some(p) if config.profiles.contains_key(p) => Ok(Some(p.to_string())),
-        Some(p) => Err(ConfigError::Profile(format!("unknown profile {p:?}"))),
-    }
+/// Parse and validate config text: the gateway's own loader, without profile selection.
+pub fn parse_config(text: &str, path_for_errors: &str) -> Result<Config, ConfigError> {
+    let config: Config = serde_json::from_str(text).map_err(|e| ConfigError::Parse {
+        path: path_for_errors.to_string(),
+        reason: redact_serde_message(&e.to_string()),
+    })?;
+    config.validate()?;
+    Ok(config)
 }
 
-/// Parse and validate config text and resolve the profile.
+fn build_snapshot(
+    config: Config,
+    sel: &Selection,
+    key: ChangeKey,
+    text: &str,
+) -> Result<Snapshot, ConfigError> {
+    if let Some(p) = &sel.profile {
+        if !config.profiles.contains_key(p) {
+            return Err(ConfigError::Profile(format!(
+                "the active profile {p:?} is not in the config"
+            )));
+        }
+    }
+    Ok(Snapshot {
+        config,
+        profile: sel.profile.clone(),
+        selected_by: sel.selected_by,
+        matched_project: sel.matched_project.clone(),
+        key,
+        hash: crate::hash::sha256_hex(text.as_bytes()),
+    })
+}
+
+/// Parse and validate config text and resolve the profile from `profile` (a `--profile`
+/// value) only, without a working-directory match.
 pub fn parse_snapshot(
     text: &str,
     profile: Option<&str>,
     key: ChangeKey,
     path_for_errors: &str,
 ) -> Result<Snapshot, ConfigError> {
-    let config: Config = serde_json::from_str(text).map_err(|e| ConfigError::Parse {
-        path: path_for_errors.to_string(),
-        reason: redact_serde_message(&e.to_string()),
-    })?;
-    config.validate()?;
-    let profile = resolve_profile(&config, profile)?;
-    Ok(Snapshot {
-        config,
-        profile,
-        key,
-        hash: crate::hash::sha256_hex(text.as_bytes()),
-    })
+    let config = parse_config(text, path_for_errors)?;
+    let sel = select_profile(&config, profile, None)?;
+    build_snapshot(config, &sel, key, text)
 }
 
 fn read_text(path: &Path, file: File) -> Result<String, ConfigError> {
@@ -507,7 +663,8 @@ fn read_snapshot(
     parse_snapshot(&text, profile, key, &path.display().to_string())
 }
 
-/// Load a config file securely and resolve the profile.
+/// Load a config file securely and resolve the profile from `profile` only (see
+/// [`Reloader::start`] for the selection by working directory).
 pub fn load(path: &Path, profile: Option<&str>) -> Result<Snapshot, ConfigError> {
     let (file, key) = open_checked(path)?;
     read_snapshot(path, file, key, profile)
@@ -524,18 +681,38 @@ pub enum Reload {
 #[derive(Debug)]
 pub struct Reloader {
     path: PathBuf,
-    profile: Option<String>,
+    selection: Selection,
     current: Mutex<Arc<Snapshot>>,
 }
 
 impl Reloader {
+    /// Load with `--profile` semantics only (no working-directory match).
     pub fn new(path: PathBuf, profile: Option<String>) -> Result<Self, ConfigError> {
-        let snap = load(&path, profile.as_deref())?;
+        Self::start(path, profile.as_deref(), None)
+    }
+
+    /// Load and select the profile: `flag`, else the longest `projects` match of `cwd`,
+    /// else none. The selection is pinned for the life of the reloader.
+    pub fn start(
+        path: PathBuf,
+        flag: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let (file, key) = open_checked(&path)?;
+        let text = read_text(&path, file)?;
+        let config = parse_config(&text, &path.display().to_string())?;
+        let selection = select_profile(&config, flag, cwd)?;
+        let snap = build_snapshot(config, &selection, key, &text)?;
         Ok(Self {
             path,
-            profile,
+            selection,
             current: Mutex::new(Arc::new(snap)),
         })
+    }
+
+    /// The profile selection made at startup.
+    pub fn selection(&self) -> &Selection {
+        &self.selection
     }
 
     /// The current immutable snapshot (in-flight calls keep the one they took).
@@ -573,12 +750,9 @@ impl Reloader {
                 return Ok(Reload::Unchanged);
             }
             let text = read_text(&self.path, file)?;
-            let parsed = parse_snapshot(
-                &text,
-                self.profile.as_deref(),
-                key,
-                &self.path.display().to_string(),
-            );
+            // The pinned selection is reused: a reload never selects again.
+            let parsed = parse_config(&text, &self.path.display().to_string())
+                .and_then(|c| build_snapshot(c, &self.selection, key, &text));
             let snap = match parsed {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
@@ -673,11 +847,87 @@ mod tests {
     }
 
     #[test]
-    fn prod_glob_in_allow_rejected_but_deny_ok() {
-        let bad = r#"{"servers":{"a":{"transport":"http","url":"https://example.com","prod":true,"allow":["get_*"]}}}"#;
-        assert!(parse(bad, None).is_err());
-        let ok = r#"{"servers":{"a":{"transport":"http","url":"https://example.com","prod":true,"allow":["get_x"],"deny":["del_*"]}}}"#;
-        assert!(parse(ok, None).is_ok());
+    fn prod_is_a_label_globs_and_missing_allow_are_fine() {
+        let t = r#"{"servers":{"a":{"transport":"http","url":"https://example.com","prod":true,"allow":["get_*"],"deny":["del_*"]},
+            "b":{"transport":"http","url":"https://example.com","prod":true}}}"#;
+        let s = parse(t, None).unwrap();
+        assert!(s.is_allowed("a", "get_x"));
+        assert!(!s.is_allowed("a", "del_x"));
+        assert!(s.is_allowed("b", "anything"), "missing allow on prod = every tool");
+    }
+
+    #[test]
+    fn lexical_normalization() {
+        assert_eq!(
+            normalize_lexically(Path::new("/a/./b//c/../d/")),
+            PathBuf::from("/a/b/d")
+        );
+        assert_eq!(normalize_lexically(Path::new("/../x")), PathBuf::from("/x"));
+    }
+
+    fn profiles_cfg(profiles: &str, common: &str) -> Config {
+        let t = format!(
+            r#"{{"servers":{{"a":{{"transport":"stdio","command":"c"}},"b":{{"transport":"stdio","command":"c"}},"c":{{"transport":"stdio","command":"c"}}}},
+                "common":{common},"profiles":{profiles}}}"#
+        );
+        parse_config(&t, "test").unwrap()
+    }
+
+    #[test]
+    fn select_by_cwd_component_wise_and_longest() {
+        let cfg = profiles_cfg(
+            r#"{"corp":{"servers":["a"],"projects":["/nonexistent-mlg/p/corp"]},
+                "deep":{"servers":["b"],"projects":["/nonexistent-mlg/p/corp/sub/"]},
+                "other":{"servers":["c"],"projects":["/nonexistent-mlg/p/corp2"]}}"#,
+            "[]",
+        );
+        let sel = |cwd: &str| select_profile(&cfg, None, Some(Path::new(cwd))).unwrap();
+        let s = sel("/nonexistent-mlg/p/corp");
+        assert_eq!(s.profile.as_deref(), Some("corp"));
+        assert_eq!(s.selected_by, SelectedBy::Cwd);
+        assert_eq!(s.matched_project.as_deref(), Some("/nonexistent-mlg/p/corp"));
+        assert_eq!(sel("/nonexistent-mlg/p/corp/x/y").profile.as_deref(), Some("corp"));
+        assert_eq!(sel("/nonexistent-mlg/p/corp2/x").profile.as_deref(), Some("other"));
+        assert_eq!(sel("/nonexistent-mlg/p/corp/sub/z").profile.as_deref(), Some("deep"));
+        assert_eq!(sel("/nonexistent-mlg/p/corp/./sub/../sub").profile.as_deref(), Some("deep"));
+        let none = sel("/nonexistent-mlg/p/cor");
+        assert_eq!(none, Selection::none());
+        // the flag wins over the working directory
+        let f = select_profile(&cfg, Some("other"), Some(Path::new("/nonexistent-mlg/p/corp"))).unwrap();
+        assert_eq!(f.profile.as_deref(), Some("other"));
+        assert_eq!(f.selected_by, SelectedBy::Flag);
+        assert_eq!(f.matched_project, None);
+    }
+
+    #[test]
+    fn duplicate_project_and_bad_common_are_errors() {
+        let t = r#"{"servers":{"a":{"transport":"stdio","command":"c"}},
+            "profiles":{"x":{"projects":["/nonexistent-mlg/q"]},"y":{"projects":["/nonexistent-mlg/q/"]}}}"#;
+        let e = parse(t, None).unwrap_err().to_string();
+        assert!(e.contains("one profile"), "{e}");
+        let same = r#"{"servers":{},"profiles":{"x":{"projects":["/nonexistent-mlg/q","/nonexistent-mlg/q"]}}}"#;
+        assert!(parse(same, None).is_ok());
+        let rel = r#"{"servers":{},"profiles":{"x":{"projects":["rel/path"]}}}"#;
+        assert!(parse(rel, None).is_err());
+        let common = r#"{"servers":{},"common":["ghost"]}"#;
+        assert!(parse(common, None).unwrap_err().to_string().contains("ghost"));
+    }
+
+    #[test]
+    fn visibility_with_common() {
+        let t = r#"{"servers":{"a":{"transport":"stdio","command":"c"},"b":{"transport":"stdio","command":"c"},"c":{"transport":"stdio","command":"c"}},
+            "common":["c"],"profiles":{"p":{"servers":["a","c"],"overrides":{"c":{"deny":["x"]}}}}}"#;
+        let none = parse(t, None).unwrap();
+        assert_eq!(none.visible_server_names(), vec!["c"]);
+        assert_eq!(none.selected_by, SelectedBy::None);
+        assert!(none.is_allowed("c", "x"), "no profile: no override");
+        assert!(!none.is_allowed("a", "y"));
+        let p = parse(t, Some("p")).unwrap();
+        assert_eq!(p.visible_server_names(), vec!["c", "a"]);
+        assert!(!p.is_allowed("c", "x"), "override of a common server applies");
+        // common alone, no profiles: only common
+        let c = r#"{"servers":{"a":{"transport":"stdio","command":"c"},"b":{"transport":"stdio","command":"c"}},"common":["b"]}"#;
+        assert_eq!(parse(c, None).unwrap().visible_server_names(), vec!["b"]);
     }
 
     const PROFILED: &str = r#"{"servers":{
@@ -687,10 +937,10 @@ mod tests {
 
     #[test]
     fn profile_rules() {
-        assert!(matches!(
-            parse(PROFILED, None),
-            Err(ConfigError::Profile(_))
-        ));
+        // no profile selected and no common: nothing visible
+        let none = parse(PROFILED, None).unwrap();
+        assert!(none.visible_server_names().is_empty());
+        assert!(!none.is_allowed("a", "ok"));
         assert!(matches!(
             parse(PROFILED, Some("zzz")),
             Err(ConfigError::Profile(_))

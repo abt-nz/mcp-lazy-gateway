@@ -16,7 +16,9 @@ Status: v1. Linux and macOS only (Windows is not supported).
 
 - [Install](#install)
 - [Configuration](#configuration)
+- [Profiles](#profiles)
 - [Policy](#policy)
+- [The policy command](#the-policy-command)
 - [The four tools](#the-four-tools)
 - [Claude Code setup](#claude-code-setup)
 - [What the model sees](#what-the-model-sees)
@@ -26,6 +28,7 @@ Status: v1. Linux and macOS only (Windows is not supported).
 - [Audit log](#audit-log)
 - [mcp_log](#mcp_log)
 - [import-claude](#import-claude)
+- [Upgrading from 0.1.0-rc3](#upgrading-from-010-rc3)
 - [Known limits](#known-limits)
 - [Threat model](#threat-model)
 - [Releasing](#releasing)
@@ -47,7 +50,7 @@ The build uses rustls, there is no OpenSSL. HTTPS certificates are checked again
 the usual CA certificates must be installed on the machine.
 
 Subcommands: `mcp-lazy-gateway [--config PATH] [--profile NAME] [--state-dir DIR]` runs the server on stdio;
-`import-claude` and `audit-verify` are described below.
+`policy`, `import-claude` and `audit-verify` are described below.
 
 ## Configuration
 
@@ -58,7 +61,9 @@ with no group or other permissions (`chmod 600`). The same check is repeated on 
 ```
 {
   "servers":  { "<name>": { ...server... } },
-  "profiles": { "<name>": { "servers": ["<name>", ...], "overrides": { "<server>": { "allow": [...], "deny": [...] } } } }
+  "common":   ["<server>", ...],
+  "profiles": { "<name>": { "servers": ["<name>", ...], "projects": ["/abs/dir", ...],
+                            "overrides": { "<server>": { "allow": [...], "deny": [...] } } } }
 }
 ```
 
@@ -72,15 +77,14 @@ ignored. A server has:
 | `headers` | http only. Map of header name to a literal string, or to `{"command": [argv...], "ttl_s": 300, "timeout_s": 10}`: the argv (no shell) is run and its stdout, minus one trailing newline, is the value; cached for `ttl_s`; killed after `timeout_s` |
 | `command`, `args`, `env` | stdio only: the program, its arguments and extra environment |
 | `description` | one line shown to the model next to the server name |
-| `prod` | `true` marks a production server (see [Policy](#policy)) |
+| `prod` | `true` labels a production server (a label only, see [Policy](#policy)) |
 | `timeout_s` | wall-clock limit of one call to this server, default 600 |
 | `tool_timeouts` | map of exact tool name to `timeout_s` for that tool |
 | `allow`, `deny` | policy lists of tool names or globs |
 | `pin` | reserved for v2; accepted and ignored |
 
-Profiles pick the servers a gateway process exposes. If the file defines any profile, `--profile NAME` is
-required; without profiles all servers are exposed and `--profile` is an error. A profile may narrow the
-policy of a server with `overrides`.
+Profiles and `common` pick the servers a gateway process exposes, see [Profiles](#profiles). A profile may
+narrow the policy of a server with `overrides`.
 
 An annotated example (`examples/servers.example.json`, all hosts are `example.com`):
 
@@ -117,9 +121,14 @@ An annotated example (`examples/servers.example.json`, all hosts are `example.co
       "deny": ["delete_*"]
     }
   },
+  "common": ["local-tools"],
   "profiles": {
-    "project-a": { "servers": ["docs", "billing"], "overrides": { "docs": { "allow": ["search_*"] } } },
-    "project-b": { "servers": ["local-tools"] }
+    "project-a": {
+      "servers": ["docs", "billing"],
+      "projects": ["/home/me/src/project-a"],
+      "overrides": { "docs": { "allow": ["search_*"] } }
+    },
+    "project-b": { "servers": ["local-tools"], "projects": ["/home/me/src/project-b"] }
   }
 }
 ```
@@ -136,29 +145,109 @@ again on demand. Their stderr goes to the profile log (mode 0600), never to the 
 At most 4 calls run at once per child; more wait for a slot, and the wait counts against `timeout_s`. After 3
 consecutive failed connect attempts the gateway stops trying that child for 30 seconds.
 
+## Profiles
+
+Register the gateway **once, at user scope, without `--profile`**; the profile then follows the directory Claude
+Code runs in. The profile is chosen once, when the gateway starts:
+
+1. `--profile NAME`, if given (an unknown name is an error);
+2. otherwise the profile with the **longest** `projects` entry that contains the working directory. Paths are
+   compared **component-wise** (`/p/corp` matches `/p/corp/sub` but not `/p/corp2`), after canonicalizing both
+   sides (symlinks resolved; an entry that does not exist is normalized lexically);
+3. otherwise **no profile**: only the `common` servers.
+
+There is no fallback default profile. The servers visible in a profile are `common` plus the profile's
+`servers`. For backward compatibility a config that defines **neither profiles nor `common`** exposes every
+server.
+
+- `projects` entries are absolute paths. The same directory in two profiles is a config error, and so is an
+  unknown server in `common` or in a profile.
+- `overrides` may name the profile's servers and the `common` servers.
+- The profile is **pinned** for the life of the gateway process: a reload never selects again. If the pinned
+  profile disappears from the file, the reload is rejected and the old config stays in force.
+- `mcp_servers` reports `profile`, `selectedBy` (`flag`, `cwd` or `none`) and `matchedProject` (the `projects`
+  entry that matched); the genesis record of the audit file carries the same as `profile`, `selected_by` and
+  `matched_project`.
+
+Servers keep unique, honest names (for example `sessions-corp` and `sessions-home`); there are no aliases.
+
+**What to put behind the gateway.** Heavy or rarely used servers. A server whose own instructions matter in
+every session (for example a per-project `sessions`-like server) is better registered with Claude Code directly,
+per project, so its instructions reach the model without a gateway call.
+
 ## Policy
 
 A call to a tool is allowed only if **both** the server policy **and** the active profile's override allow it,
 evaluated on every call before anything is connected or sent. Therefore a profile can narrow, never widen.
+The model is "everything minus exceptions".
 
 - A tool is allowed by a list if it matches one of its entries. Entries are exact names or globs with `*`
   (any run of characters) and `?` (one character), matching the **whole** name, case-sensitive.
 - **Deny beats allow.**
-- A **missing** `allow` allows every tool of a non-prod server (as if `["*"]`) and nothing of a prod server.
-  An empty `allow: []` allows nothing. Use `deny` to cut out the dangerous tools of a non-prod server.
-- `prod: true`: `allow` may contain **exact names only** (a glob there makes the config invalid and the gateway
-  refuses to start or keeps the previous config); `deny` may still use globs. The server is labelled PROD in
-  `mcp_servers`, in the label of every `mcp_call` result and in every call record of the audit file. A profile override can never
-  widen a prod server. A prod `allow` entry that the child does not list gets a warning in `mcp_servers`.
-  The gateway does not guess from child-supplied hints such as `destructiveHint`.
+- A **missing** `allow` allows every tool (as if `["*"]`), for every server, prod or not. An empty `allow: []`
+  allows nothing. Use `deny` to cut out the dangerous tools.
+- `prod: true` is a **label only**: the server is labelled PROD in `mcp_servers`, in the label of every
+  `mcp_call` result and in every call record of the audit file. It does not change the policy; globs are legal
+  in `allow` and `deny` of any server. The gateway does not guess from child-supplied hints such as
+  `destructiveHint`.
 - Denied tools are not listed by `mcp_tools` (only counted), and calling one returns a gateway error and writes a
   `policy-deny` audit record.
+
+## The policy command
+
+```
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] policy show [<server>]
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] policy deny <server> <glob>...
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] policy undeny <server> <glob>...
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] policy reset <server>
+```
+
+- `show` prints, per server, the name, the host (no url path or query; `stdio` for stdio servers), the PROD
+  label, `allow` and `deny`. It never prints header, env or argument values.
+- `deny` adds globs to the server's `deny` list (narrows). A glob that is already there is a no-op with a message.
+- `undeny` removes globs from `deny` (widens). A glob that is not there is an error and nothing changes.
+- `reset` removes the server's `allow` and `deny` (widens: every tool is allowed).
+- There is no `policy allow`: edit `allow` by hand if you need an allow list. Only server-level lists are edited;
+  profile `overrides` stay hand edits. An unknown server is an error.
+
+Every edit takes an exclusive `flock` on the sibling lock file `servers.json.lock`, reads the file with the
+gateway's checks, changes only `servers.<name>.allow` / `deny`, validates the result with the gateway's own loader,
+writes it through a 0600 temp file, fsync and rename (the file is rewritten as pretty JSON with sorted keys),
+prints the lists before and after, and writes a hash-linked `policy-edit` audit record (server, op, globs, pid) to
+a new audit file in the state dir. `mcp_log kind=audit` shows these records in every profile; `audit-verify`
+checks the file. Running gateways pick the change up on their next call (hot reload).
+
+**This is a convenience and an audit path, not the enforcement.** The gateway enforces whatever the file says;
+what keeps a model from widening its own rights is Claude Code's permission settings. A suggested setup in
+`~/.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(mcp-lazy-gateway policy show:*)",
+      "Bash(mcp-lazy-gateway policy deny:*)"
+    ],
+    "ask": [
+      "Bash(mcp-lazy-gateway policy undeny:*)",
+      "Bash(mcp-lazy-gateway policy reset:*)"
+    ],
+    "deny": [
+      "Read(~/.config/mcp-lazy-gateway/servers.json)",
+      "Edit(~/.config/mcp-lazy-gateway/servers.json)"
+    ]
+  }
+}
+```
+
+Whether an `ask` rule still prompts when Claude Code runs in auto mode is **unverified**: check it on your
+version before you rely on it; if in doubt, put `undeny` and `reset` under `deny` and run them yourself.
 
 ## The four tools
 
 | tool | arguments | what it does |
 | --- | --- | --- |
-| `mcp_servers` | none | The children of the active profile: name, description, PROD flag, state (`connected`, `error: ...`, `not yet connected`), the child's own instructions (capped) and warnings. Never connects. |
+| `mcp_servers` | none | The children of the active profile: name, description, PROD flag, state (`connected`, `error: ...`, `not yet connected`) and the child's own instructions (capped); plus `profile`, `selectedBy` and `matchedProject`. Never connects. |
 | `mcp_tools` | `server?`, `names?`, `query?`, `refresh?` | Tool names and short descriptions of the tools the policy allows, plus a count of hidden ones. Full schemas (`inputSchema`, `outputSchema`, `annotations` unmodified) only for tools listed in `names` (no cap on the number). `query`: words that must all appear in name or description. Without `server`, children whose tool list is not cached yet are reported as "not checked"; `refresh=true` connects to all of them in parallel (about 10 s each, partial results), re-reads the lists and does not bypass an open circuit breaker. Same-named tools on several servers are shown as one row listing the servers. Paginated child lists are followed. |
 | `mcp_call` | `server`, `tool`, `args?` | Runs a tool. Policy is checked first, arguments are validated against the child's `inputSchema` (a JSON Schema subset, no `$ref`; a schema that cannot be used is skipped and the label says so), then the call is sent. |
 | `mcp_log` | `kind?`, `server?`, `lines?`, `query?`, `since?` | Read-only view of the profile log or the audit feed, see [mcp_log](#mcp_log). |
@@ -167,14 +256,16 @@ The tool descriptions and server instructions are fixed text. Nothing a child sa
 
 ## Claude Code setup
 
-Register the gateway once, at user scope, with a profile:
+Register the gateway once, at user scope, without a profile:
 
 ```
-claude mcp add --scope user mcp-lazy-gateway -- mcp-lazy-gateway --profile project-a
+claude mcp add --scope user mcp-lazy-gateway -- mcp-lazy-gateway
 ```
 
-Use a different registration name and `--profile` per project if you want different sets of servers. The
-gateway connects to nothing at startup, so adding it costs no time.
+Claude Code starts the gateway in the project directory, so each project gets the profile whose `projects`
+contain it (see [Profiles](#profiles)), and every other directory gets the `common` servers. To force a profile,
+pass `--profile NAME` in the registration (for example a project-scope registration). The gateway connects to
+nothing at startup, so adding it costs no time.
 
 **Stop the model from widening its own rights.** The config is re-read on every call, and a model that can edit
 it can grant itself tools. Deny it access in Claude Code's settings (`~/.claude/settings.json`):
@@ -276,13 +367,16 @@ mode) and parsed from it.
 Every gateway process writes `audit-<utc-start>-<pid>.jsonl` in `~/.local/state/mcp-lazy-gateway/` (override with
 `--state-dir` or `XDG_STATE_HOME`; the directory is created 0700, the file 0600 with O_EXCL). One JSON line per
 record, one `write` per line, hash-linked: each record carries the SHA-256 of the previous line. The first record
-is `genesis` (profile, config hash, version, pid). Other records:
+is `genesis` (profile, config hash, version, pid, and how the profile was selected: `selected_by`,
+`matched_project`). Other records:
 
 - `reload`: applied or rejected, old and new config hash.
 - `call-started`: written **before** the call is sent.
 - `call-finished`: outcome `ok`, `child-error`, `transport-unknown`, `timeout`, `cancelled`, `aborted` or
   `not-sent`, and the duration.
 - `policy-deny`.
+- `policy-edit`: written by the [policy command](#the-policy-command) to a file of its own, whose genesis has
+  `"source": "cli"` and `profile: null`.
 
 Call records carry server, PROD flag, profile, tool, argument key names and serialized size, never values.
 
@@ -306,7 +400,7 @@ The profile log is `<state dir>/<profile>.log` (`default.log` without profiles),
 - `kind=log` (default): the profile log: connect failures, header command errors, child stderr and child log
   notifications. Entries from a child are flagged `"untrusted": true` and stay inside a JSON string.
 - `kind=audit`: the audit records of the profile from all gateway processes (every `audit-*.jsonl` whose genesis
-  names the profile) as one feed ordered by time. The newest 200 files of the profile and at most 32 MiB in total
+  names the profile, plus the files of the `policy` command) as one feed ordered by time. The newest 200 files of the profile and at most 32 MiB in total
   are read per call. Fields such as `detail` or `error` may quote error text of a child or transport: untrusted.
 - `server` keeps entries about one server, `query` is a case-insensitive substring, `since` an RFC 3339
   timestamp, `lines` (1 to 1000) the last N entries after filtering. Known secrets are scrubbed before filtering
@@ -317,7 +411,7 @@ Connection and header-command errors end with `see mcp_log(server="<name>")`.
 ## import-claude
 
 ```
-mcp-lazy-gateway import-claude --claude-config ~/.claude.json --project <dir> --server <name>... [--config <servers.json>] [--force] [--prod]
+mcp-lazy-gateway import-claude --claude-config ~/.claude.json --project <dir> --server <name>... [--as <name>] [--profile <profile>] [--config <servers.json>] [--force]
 ```
 
 Reads three places, in increasing precedence: top-level `mcpServers` of the Claude config (user scope),
@@ -325,14 +419,30 @@ Reads three places, in increasing precedence: top-level `mcpServers` of the Clau
 (local scope). It copies the url and static headers of `type: http` / `streamable-http` entries into the
 `servers` section of `~/.config/mcp-lazy-gateway/servers.json` (or `--config`; created 0600 if missing).
 
-- New servers get **`allow: ["*"]`**: every tool is usable at once; narrow it with `allow` / `deny` if needed.
-  With `--prod` they get `prod: true` and an **empty `allow`**: nothing is usable until you list exact tool names.
+- New servers get **`allow: ["*"]`**: every tool is usable at once; narrow it with `policy deny` if needed. Set
+  `prod: true` by hand to label a production server.
+- `--as <name>` stores the server under another name (only with exactly one `--server`), for example to keep
+  `sessions` of two projects apart as `sessions-corp` and `sessions-home`.
+- `--profile <profile>` creates that profile or extends it: the imported servers are added to its `servers` and
+  the canonical `--project` path to its `projects`, so a gateway started in that project selects it.
 - stdio and SSE entries are refused, and so is any url or header value containing an unexpanded `${VAR}`: move
   those by hand.
 - An existing name is refused unless `--force`, which replaces url and headers and keeps everything else.
 - Other content of the file is kept, but the file is **rewritten as pretty JSON with sorted keys**. The result is
   validated with the gateway's own loader and written through a 0600 temp file and rename.
 - The output names servers and hosts only, never values. A url with userinfo is never quoted in an error.
+
+## Upgrading from 0.1.0-rc3
+
+- **A prod server without `allow` flips from deny-all to allow-all.** Before, a missing `allow` on a `prod: true`
+  server allowed nothing; now it allows every tool, as for any server. Add `deny` globs (`policy deny`) or an
+  explicit `allow` list to such servers **before** upgrading.
+- Glob entries in `allow` of prod servers are accepted now; the `prod allow entry ... is not among the tools`
+  warning and `import-claude --prod` are gone.
+- `--profile` is no longer required when profiles exist: without it the profile is chosen by the working
+  directory, or none (only `common`). A gateway registered with `--profile` behaves as before.
+- Older binaries reject the new fields (`common`, `projects`): unknown keys are errors. After upgrading, restart
+  **all** Claude Code sessions, so that no old gateway process keeps reading (and rejecting) the new file.
 
 ## Known limits
 

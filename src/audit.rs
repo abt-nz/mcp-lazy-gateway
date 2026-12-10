@@ -9,7 +9,12 @@
 //!
 //! `hash` is the SHA-256 (hex) of the line without the trailing `,"hash":"..."` member (the
 //! `}` is kept), so a verifier never has to re-serialize anything. The first record is
-//! the `genesis` record (profile, config hash, gateway version, pid) whose `prev` is 64 zeros.
+//! the `genesis` record (profile, config hash, gateway version, pid, and for a gateway how
+//! the profile was selected) whose `prev` is 64 zeros.
+//!
+//! The `policy` CLI writes a file of its own per edit (genesis with `"source": "cli"` and
+//! `profile: null`, then one `policy-edit` record); `mcp_log kind=audit` shows such files in
+//! every profile.
 //!
 //! Records never carry argument values: only key names and the serialized size. All text is
 //! scrubbed of known config secrets. If a write fails the sink refuses further
@@ -22,10 +27,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::hash::{format_compact_utc, format_rfc3339_ms, now_ms, sha256_hex};
 use crate::log::ProfileLog;
+use crate::logview;
 use crate::scrub::Scrubber;
 
 /// `prev` of the genesis record.
@@ -168,6 +174,15 @@ impl AuditSink for RecordingAudit {
 // ---------------------------------------------------------------------------------------
 // the audit file
 
+/// `audit-<utc-start>-<pid>.jsonl` for this process.
+pub fn file_name() -> String {
+    format!(
+        "audit-{}-{}.jsonl",
+        format_compact_utc(now_ms().div_euclid(1000)),
+        std::process::id()
+    )
+}
+
 struct State {
     file: File,
     prev: String,
@@ -201,13 +216,7 @@ impl FileAudit {
         scrubber: Arc<Scrubber>,
         log: Arc<ProfileLog>,
     ) -> std::io::Result<Self> {
-        let start = now_ms();
-        let name = format!(
-            "audit-{}-{}.jsonl",
-            format_compact_utc(start.div_euclid(1000)),
-            std::process::id()
-        );
-        Self::create_in(dir, &name, profile, config_hash, scrubber, log)
+        Self::create_in(dir, &file_name(), profile, config_hash, scrubber, log)
     }
 
     /// Like [`FileAudit::create`] with an explicit file name (tests simulate other processes).
@@ -216,6 +225,20 @@ impl FileAudit {
         name: &str,
         profile: Option<&str>,
         config_hash: &str,
+        scrubber: Arc<Scrubber>,
+        log: Arc<ProfileLog>,
+    ) -> std::io::Result<Self> {
+        Self::create_with(dir, name, profile, config_hash, Map::new(), scrubber, log)
+    }
+
+    /// Like [`FileAudit::create_in`] with extra genesis members (for example how the profile
+    /// was selected). The standard members (profile, config_hash, version, pid) win.
+    pub fn create_with(
+        dir: &Path,
+        name: &str,
+        profile: Option<&str>,
+        config_hash: &str,
+        extra: Map<String, Value>,
         scrubber: Arc<Scrubber>,
         log: Arc<ProfileLog>,
     ) -> std::io::Result<Self> {
@@ -237,16 +260,27 @@ impl FileAudit {
                 failed: None,
             }),
         };
-        let genesis = json!({
-            "profile": profile,
-            "config_hash": config_hash,
-            "version": env!("CARGO_PKG_VERSION"),
-            "pid": std::process::id(),
-        });
+        let mut genesis = extra;
+        genesis.insert("profile".into(), json!(profile));
+        genesis.insert("config_hash".into(), json!(config_hash));
+        genesis.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+        genesis.insert("pid".into(), json!(std::process::id()));
+        let genesis = logview::map_strings(Value::Object(genesis), &|s| audit.sc(s));
         audit
             .append("genesis", genesis)
             .map_err(std::io::Error::other)?;
         Ok(audit)
+    }
+
+    /// A `policy-edit` record of the `policy` CLI. An `Err` means it was not written.
+    pub fn policy_edit(&self, server: &str, op: &str, globs: &[String]) -> Result<(), String> {
+        let data = json!({
+            "server": self.sc(server),
+            "op": op,
+            "globs": globs.iter().map(|g| self.sc(g)).collect::<Vec<_>>(),
+            "pid": std::process::id(),
+        });
+        self.append("policy-edit", data)
     }
 
     pub fn path(&self) -> &Path {
@@ -359,7 +393,13 @@ pub struct VerifyError {
     pub reason: String,
 }
 
-const KINDS: [&str; 4] = ["reload", "call-started", "call-finished", "policy-deny"];
+const KINDS: [&str; 5] = [
+    "reload",
+    "call-started",
+    "call-finished",
+    "policy-deny",
+    "policy-edit",
+];
 
 /// Split a record line into (body, hash) without re-serializing.
 fn split_line(line: &str) -> Option<(String, &str)> {
@@ -567,6 +607,36 @@ mod tests {
         let dm = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(fm, 0o600);
         let _ = dm; // the dir existed already (created by the test helper)
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn genesis_extras_and_policy_edit_verify() {
+        let dir = temp_dir("extra");
+        let scrubber = Arc::new(Scrubber::new());
+        let log = Arc::new(ProfileLog::discard(scrubber.clone()));
+        let mut extra = Map::new();
+        extra.insert("selected_by".into(), json!("cwd"));
+        extra.insert("profile".into(), json!("must-not-win"));
+        let a = FileAudit::create_with(
+            &dir,
+            &file_name(),
+            Some("p"),
+            &sha256_hex(b"cfg"),
+            extra,
+            scrubber,
+            log,
+        )
+        .unwrap();
+        a.policy_edit("docs", "deny", &["drop_*".to_string()]).unwrap();
+        let text = std::fs::read_to_string(a.path()).unwrap();
+        assert_eq!(verify_text(&text), Ok(2));
+        let g: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(g["data"]["profile"], json!("p"));
+        assert_eq!(g["data"]["selected_by"], json!("cwd"));
+        let r: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(r["kind"], json!("policy-edit"));
+        assert_eq!(r["data"]["globs"], json!(["drop_*"]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

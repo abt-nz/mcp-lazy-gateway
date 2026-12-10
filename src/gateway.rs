@@ -21,7 +21,6 @@ use crate::config::{self, Reload, Reloader, ServerConfig, Snapshot, Transport};
 use crate::error::{cap_chars, ErrClass, GwError};
 use crate::log::ProfileLog;
 use crate::logview;
-use crate::policy;
 use crate::registry::Registry;
 use crate::scrub::Scrubber;
 use crate::validate::{validate, Validation};
@@ -348,18 +347,6 @@ impl Gateway {
                 .as_ref()
                 .map_or_else(|| "not yet connected".to_string(), |s| s.state());
             let tools = slot.as_ref().and_then(|s| s.cached_tools());
-            let mut warnings: Vec<String> = Vec::new();
-            if let Some(t) = &tools {
-                let names: Vec<String> = t
-                    .iter()
-                    .filter_map(|x| x.get("name").and_then(Value::as_str).map(str::to_string))
-                    .collect();
-                for missing in policy::prod_allow_missing(cfg, &names) {
-                    warnings.push(self.sc(&format!(
-                        "prod allow entry {missing:?} is not among the tools this server lists"
-                    )));
-                }
-            }
             let instructions = slot
                 .as_ref()
                 .and_then(|s| s.instructions())
@@ -394,11 +381,12 @@ impl Gateway {
                 "state": self.sc(&state),
                 "instructions": instructions,
                 "toolsCached": tools.as_ref().map(|t| t.len()),
-                "warnings": warnings,
             }));
         }
         let mut out = json!({
             "profile": snap.profile,
+            "selectedBy": snap.selected_by.as_str(),
+            "matchedProject": snap.matched_project.as_deref().map(|p| self.sc(p)),
             "servers": list,
         });
         if let Some(e) = self.reload_error() {

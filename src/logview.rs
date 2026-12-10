@@ -133,7 +133,8 @@ fn first_line(path: &Path) -> Option<String> {
 
 /// Audit records of `profile` across all process files in `dir`, one feed ordered by time.
 ///
-/// Files are first filtered by the profile of their genesis record, then the newest
+/// Files are first filtered by the profile of their genesis record (files of the `policy`
+/// CLI, genesis `"source": "cli"`, belong to every profile), then the newest
 /// `MAX_AUDIT_FILES` are kept, then read newest first within a total byte budget. Within one
 /// file the order is the `seq` order even if the clock went back. `scrub` is applied to each
 /// line before query matching.
@@ -167,11 +168,10 @@ pub fn read_audit(
         if genesis.get("kind").and_then(Value::as_str) != Some("genesis") {
             continue;
         }
-        let file_profile = genesis
-            .get("data")
-            .and_then(|d| d.get("profile"))
-            .and_then(Value::as_str);
-        if file_profile == profile {
+        let data = genesis.get("data");
+        let file_profile = data.and_then(|d| d.get("profile")).and_then(Value::as_str);
+        let cli = data.and_then(|d| d.get("source")).and_then(Value::as_str) == Some("cli");
+        if cli || file_profile == profile {
             mine.push(name);
         }
     }
@@ -330,6 +330,33 @@ mod tests {
             &id,
         );
         assert_eq!(sel.matched, 2);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cli_audit_files_belong_to_every_profile() {
+        let d = dir("auditcli");
+        std::fs::write(
+            d.join("audit-20200101T000000Z-7.jsonl"),
+            format!(
+                "{}\n{}\n",
+                r#"{"seq":0,"ts":"2020-01-01T00:00:00.000Z","kind":"genesis","data":{"profile":null,"source":"cli"}}"#,
+                r#"{"seq":1,"ts":"2020-01-01T00:00:01.000Z","kind":"policy-edit","data":{"server":"s"}}"#
+            ),
+        )
+        .unwrap();
+        for profile in [Some("p"), None] {
+            let sel = read_audit(
+                &d,
+                profile,
+                &Filter {
+                    lines: 50,
+                    ..Default::default()
+                },
+                &id,
+            );
+            assert_eq!(sel.matched, 2, "{profile:?}");
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 

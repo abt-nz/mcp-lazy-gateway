@@ -34,15 +34,18 @@
       "deny": ["delete_*"]
     }
   },
+  "common": ["local-tools"],
   "profiles": {
     "project-a": {
       "servers": ["docs", "billing"],
+      "projects": ["/home/me/src/project-a"],
       "overrides": {
         "docs": { "allow": ["search_*"] }
       }
     },
     "project-b": {
-      "servers": ["local-tools"]
+      "servers": ["local-tools"],
+      "projects": ["/home/me/src/project-b"]
     }
   }
 }

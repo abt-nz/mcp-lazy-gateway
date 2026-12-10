@@ -7,7 +7,7 @@ use common::*;
 use mcp_lazy_gateway::audit::{Event, Outcome};
 use mcp_lazy_gateway::child::Knobs;
 use mcp_lazy_gateway::gateway::{CallArgs, ToolsArgs};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 fn knobs(f: impl FnOnce(&mut Knobs)) -> Knobs {
@@ -623,7 +623,7 @@ async fn names_return_schemas_only_for_listed_allowed_tools() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prod_allow_entry_missing_from_the_child_is_a_warning() {
+async fn prod_is_a_label_no_allow_warnings_and_selection_is_reported() {
     let fake = FakeHttp::start().await;
     let h = harness(&config_of(
         json!({"web": http_server(&fake.url(), json!({"prod": true, "allow": ["echo", "ghost"]}))}),
@@ -633,8 +633,10 @@ async fn prod_allow_entry_missing_from_the_child_is_a_warning() {
     let s = &v["servers"][0];
     assert_eq!(s["state"], "connected");
     assert_eq!(s["instructions"], "fake http child instructions");
-    let w = s["warnings"].to_string();
-    assert!(w.contains("ghost") && !w.contains("echo"), "{w}");
+    assert!(s.get("warnings").is_none(), "{s}");
+    assert_eq!(v["profile"], Value::Null);
+    assert_eq!(v["selectedBy"], "none");
+    assert_eq!(v["matchedProject"], Value::Null);
 }
 
 // ---------------------------------------------------------------------- header commands

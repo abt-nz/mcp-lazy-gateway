@@ -166,9 +166,15 @@ fn with_profiles() -> String {
 }
 
 #[test]
-fn profile_required_when_profiles_exist() {
-    let r = load_text(&with_profiles(), None);
-    assert!(matches!(r, Err(ConfigError::Profile(_))), "{r:?}");
+fn no_profile_selected_means_only_common() {
+    // profiles but no common: nothing is visible without a profile
+    let s = load_text(&with_profiles(), None).unwrap();
+    assert!(s.visible_server_names().is_empty());
+    let t = with_profiles().replacen(r#""profiles""#, r#""common":["c"],"profiles""#, 1);
+    let s = load_text(&t, None).unwrap();
+    assert_eq!(s.visible_server_names(), vec!["c"]);
+    let s = load_text(&t, Some("p1")).unwrap();
+    assert_eq!(s.visible_server_names(), vec!["c", "a", "b"]);
 }
 
 #[test]

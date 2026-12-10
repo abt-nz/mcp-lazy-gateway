@@ -10,24 +10,27 @@ use mcp_lazy_gateway::config;
 use mcp_lazy_gateway::gateway::Gateway;
 use mcp_lazy_gateway::import::{self, ImportOpts};
 use mcp_lazy_gateway::log::{default_state_dir, ProfileLog};
+use mcp_lazy_gateway::policycli::{self, PolicyOp};
 use mcp_lazy_gateway::scrub::Scrubber;
 use mcp_lazy_gateway::server::GatewayServer;
 use rmcp::{transport::stdio, ServiceExt};
+use serde_json::json;
 
 #[derive(Parser, Debug)]
 #[command(name = "mcp-lazy-gateway", version, about)]
 struct Cli {
     /// Path to servers.json (default: ~/.config/mcp-lazy-gateway/servers.json); for
-    /// import-claude the file that is edited
+    /// import-claude and policy the file that is edited
     #[arg(long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
 
-    /// Profile to activate (required when the config defines profiles)
+    /// Profile to activate (default: the profile whose `projects` contain the working
+    /// directory, else none: only `common` servers)
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
 
     /// Directory for the profile log and the audit files (default: ~/.local/state/mcp-lazy-gateway)
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", global = true)]
     state_dir: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -50,15 +53,47 @@ enum Command {
         /// Replace the url and headers of a server that already exists
         #[arg(long)]
         force: bool,
-        /// Mark new servers prod: true with an empty allow list (default: allow every tool)
-        #[arg(long)]
-        prod: bool,
+        /// Store the server under this name (exactly one --server)
+        #[arg(long = "as", value_name = "NAME")]
+        as_name: Option<String>,
+        /// Create or extend this profile: add the servers and the canonical --project path
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
+    },
+    /// Show or edit the server-level allow / deny lists (a convenience with an audit
+    /// record; enforcement is the gateway's config and Claude Code's permissions)
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
     },
     /// Verify the hash chain of an audit file; exit 0 if intact, 1 if broken
     AuditVerify {
         /// The audit-*.jsonl file
         file: PathBuf,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum PolicyAction {
+    /// Print name, host, PROD, allow and deny of one server or all servers
+    Show {
+        /// The server (default: all)
+        server: Option<String>,
+    },
+    /// Add globs to the deny list of a server (narrows)
+    Deny {
+        server: String,
+        #[arg(required = true, num_args = 1..)]
+        globs: Vec<String>,
+    },
+    /// Remove globs from the deny list of a server (widens)
+    Undeny {
+        server: String,
+        #[arg(required = true, num_args = 1..)]
+        globs: Vec<String>,
+    },
+    /// Remove the allow and deny lists of a server: every tool is allowed (widens)
+    Reset { server: String },
 }
 
 fn default_config_path() -> Result<PathBuf, String> {
@@ -75,7 +110,8 @@ async fn main() -> ExitCode {
             project,
             servers,
             force,
-            prod,
+            as_name,
+            profile,
         }) => {
             let config = match cli.config {
                 Some(p) => p,
@@ -93,7 +129,8 @@ async fn main() -> ExitCode {
                 servers,
                 config,
                 force,
-                prod,
+                as_name,
+                profile,
             };
             match import::run(&opts) {
                 Ok(out) => {
@@ -102,6 +139,38 @@ async fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("mcp-lazy-gateway: import-claude: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(Command::Policy { action }) => {
+            let config = match cli.config.map_or_else(default_config_path, Ok) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("mcp-lazy-gateway: policy: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let state_dir = match cli.state_dir.map_or_else(default_state_dir, Ok) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("mcp-lazy-gateway: policy: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let op = match action {
+                PolicyAction::Show { server } => PolicyOp::Show(server),
+                PolicyAction::Deny { server, globs } => PolicyOp::Deny(server, globs),
+                PolicyAction::Undeny { server, globs } => PolicyOp::Undeny(server, globs),
+                PolicyAction::Reset { server } => PolicyOp::Reset(server),
+            };
+            match policycli::run(&config, &state_dir, &op) {
+                Ok(out) => {
+                    print!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mcp-lazy-gateway: policy: {e}");
                     ExitCode::FAILURE
                 }
             }
@@ -131,7 +200,10 @@ async fn run(cli: Cli) -> Result<(), String> {
         Some(p) => p,
         None => default_config_path()?,
     };
-    let reloader = config::Reloader::new(path, cli.profile.clone()).map_err(|e| e.to_string())?;
+    // The profile is selected once, here: --profile, else the working directory.
+    let cwd = std::env::current_dir().ok();
+    let reloader = config::Reloader::start(path, cli.profile.as_deref(), cwd.as_deref())
+        .map_err(|e| e.to_string())?;
     let snap = reloader.snapshot();
     let scrubber = Arc::new(Scrubber::new());
     let state_dir = match cli.state_dir {
@@ -147,11 +219,16 @@ async fn run(cli: Cli) -> Result<(), String> {
         })?,
     );
     // A gateway that cannot write its audit file does not start: calls must be auditable.
+    let mut genesis = serde_json::Map::new();
+    genesis.insert("selected_by".into(), json!(snap.selected_by.as_str()));
+    genesis.insert("matched_project".into(), json!(snap.matched_project));
     let audit = Arc::new(
-        FileAudit::create(
+        FileAudit::create_with(
             &state_dir,
+            &audit::file_name(),
             snap.profile.as_deref(),
             &snap.hash,
+            genesis,
             scrubber.clone(),
             log.clone(),
         )
@@ -163,7 +240,13 @@ async fn run(cli: Cli) -> Result<(), String> {
         })?,
     );
     eprintln!(
-        "mcp-lazy-gateway: config ok, {} server(s) visible; audit file {}",
+        "mcp-lazy-gateway: config ok, profile {} (selected by {}{}), {} server(s) visible; audit file {}",
+        snap.profile.as_deref().unwrap_or("(none)"),
+        snap.selected_by.as_str(),
+        snap.matched_project
+            .as_deref()
+            .map(|p| format!(" {p}"))
+            .unwrap_or_default(),
         snap.visible_server_names().len(),
         audit.path().display()
     );
