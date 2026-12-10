@@ -150,8 +150,10 @@ pub struct ServerConfig {
     pub tool_timeouts: BTreeMap<String, u64>,
     #[serde(default)]
     pub prod: bool,
+    /// Tool allow list. Missing: every tool of a non-prod server, nothing of a prod server.
+    /// Present (even empty): exactly what it lists.
     #[serde(default)]
-    pub allow: Vec<String>,
+    pub allow: Option<Vec<String>>,
     #[serde(default)]
     pub deny: Vec<String>,
     /// Reserved for v2 (pinned tools); accepted and ignored.
@@ -313,7 +315,7 @@ fn validate_server(name: &str, s: &ServerConfig) -> Result<(), String> {
         return Err("timeouts must be positive".into());
     }
     if s.prod {
-        if let Some(g) = s.allow.iter().find(|a| policy::has_glob(a)) {
+        if let Some(g) = s.allow.iter().flatten().find(|a| policy::has_glob(a)) {
             return Err(format!(
                 "prod server: allow entries must be exact tool names, got glob {g:?}"
             ));
@@ -634,7 +636,10 @@ mod tests {
         assert_eq!(s.visible_server_names(), vec!["a", "b"]);
         assert!(s.is_allowed("a", "x"));
         assert!(!s.is_allowed("a", "y"));
-        assert!(!s.is_allowed("b", "x"));
+        assert!(
+            s.is_allowed("b", "x"),
+            "missing allow on a non-prod server allows every tool"
+        );
         assert!(!s.is_allowed("nope", "x"));
     }
 

@@ -6,7 +6,9 @@
 //! 3. `projects.<project dir>.mcpServers` of the Claude config file (local scope).
 //!
 //! Only `type: http` / `streamable-http` entries are copied: the url and the static headers.
-//! Imported servers get an empty `allow` (every tool denied until the operator lists tools).
+//! A new server gets `allow: ["*"]` (every tool), or with `prod` the flag `prod: true` and an
+//! empty `allow` (nothing until the operator lists exact tool names). `--force` on an existing
+//! server replaces url and headers only and keeps its policy.
 //! Only the `servers` section of the target is edited; everything else is kept (the file is
 //! rewritten as pretty JSON with sorted keys). The result must pass the gateway's own config
 //! validation before it replaces the file, which is written through a 0600 temp file in the
@@ -34,6 +36,8 @@ pub struct ImportOpts {
     /// The gateway config to edit (created if missing).
     pub config: PathBuf,
     pub force: bool,
+    /// Mark new servers `prod: true` with an empty `allow`.
+    pub prod: bool,
 }
 
 #[derive(Debug)]
@@ -349,7 +353,12 @@ pub fn run(opts: &ImportOpts) -> Result<String, String> {
                 if !headers.is_empty() {
                     e.insert("headers".into(), Value::Object(headers));
                 }
-                e.insert("allow".into(), json!([]));
+                if opts.prod {
+                    e.insert("prod".into(), json!(true));
+                    e.insert("allow".into(), json!([]));
+                } else {
+                    e.insert("allow".into(), json!(["*"]));
+                }
                 servers.insert(i.name.clone(), Value::Object(e));
                 "imported"
             }
@@ -371,9 +380,11 @@ pub fn run(opts: &ImportOpts) -> Result<String, String> {
 
     write_atomic(&opts.config, &text).map_err(|e| scrubber.scrub(&e))?;
     report.push_str(&format!("wrote {}\n", opts.config.display()));
-    report.push_str(
-        "imported servers have an empty allow list: every tool is denied until you list tool names in `allow`\n",
-    );
+    report.push_str(if opts.prod {
+        "new servers are prod with an empty allow list: every tool is denied until you list exact tool names in `allow`\n"
+    } else {
+        "new servers allow every tool (`allow: [\"*\"]`); narrow it with `allow` / `deny` if needed\n"
+    });
     Ok(report)
 }
 
@@ -402,6 +413,7 @@ mod tests {
             servers: servers.iter().map(|s| s.to_string()).collect(),
             config: dir.join("cfg").join("servers.json"),
             force: false,
+            prod: false,
         }
     }
 
@@ -430,6 +442,21 @@ mod tests {
     }
 
     #[test]
+    fn prod_flag_marks_new_servers_prod_with_empty_allow() {
+        let dir = tmp("prod");
+        let claude = sample(&dir);
+        let mut o = opts(&dir, claude, &["docs"]);
+        o.prod = true;
+        let out = run(&o).unwrap();
+        assert!(out.contains("prod with an empty allow list"), "{out}");
+        let cfg: Config =
+            serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.servers["docs"].prod);
+        assert_eq!(cfg.servers["docs"].allow, Some(Vec::new()));
+    }
+
+    #[test]
     fn imports_creates_config_0600_and_hides_values() {
         let dir = tmp("ok");
         let claude = sample(&dir);
@@ -451,7 +478,8 @@ mod tests {
         assert_eq!(cmode, 0o700);
         let cfg: Config = serde_json::from_str(&text).unwrap();
         cfg.validate().unwrap();
-        assert!(cfg.servers["docs"].allow.is_empty());
+        assert_eq!(cfg.servers["docs"].allow, Some(vec!["*".to_string()]));
+        assert!(!cfg.servers["docs"].prod);
         assert!(
             text.contains("canary-hdr-1"),
             "header is copied to the file"
