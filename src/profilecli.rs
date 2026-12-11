@@ -179,6 +179,10 @@ fn target(op: &ProfileOp) -> &str {
     }
 }
 
+fn invalid_name(n: &str) -> String {
+    format!("profile name {n:?} is not valid (lowercase letters, digits, `_`, `-`; at most 64)")
+}
+
 fn check_names(verb: &str, names: &[String]) -> Result<(), String> {
     if names.is_empty() {
         return Err(format!("{verb}: name at least one server"));
@@ -197,9 +201,7 @@ fn edit(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<String, 
         | ProfileOp::RemoveServer(_, s)
         | ProfileOp::CommonAdd(s)
         | ProfileOp::CommonRemove(s) => check_names(&format!("{cmd} {verb}"), s)?,
-        ProfileOp::Create(n) if !config::valid_name(n) => return Err(format!(
-            "profile name {n:?} is not valid (lowercase letters, digits, `_` and `-`, at most 64)"
-        )),
+        ProfileOp::Create(n) if !config::valid_name(n) => return Err(invalid_name(n)),
         _ => {}
     }
     // Resolve the directory before taking the lock: it does not depend on the file.
