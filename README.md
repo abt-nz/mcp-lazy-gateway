@@ -19,6 +19,7 @@ Status: v1. Linux and macOS only (Windows is not supported).
 - [Profiles](#profiles)
 - [Policy](#policy)
 - [The policy command](#the-policy-command)
+- [The profile and common commands](#the-profile-and-common-commands)
 - [The four tools](#the-four-tools)
 - [Claude Code setup](#claude-code-setup)
 - [What the model sees](#what-the-model-sees)
@@ -50,7 +51,7 @@ The build uses rustls, there is no OpenSSL. HTTPS certificates are checked again
 the usual CA certificates must be installed on the machine.
 
 Subcommands: `mcp-lazy-gateway [--config PATH] [--profile NAME] [--state-dir DIR]` runs the server on stdio;
-`policy`, `import-claude` and `audit-verify` are described below.
+`policy`, `profile`, `common`, `import-claude` and `audit-verify` are described below.
 
 ## Configuration
 
@@ -249,6 +250,91 @@ The second form of each rule covers global flags before the subcommand
 rule, auto mode ran `policy undeny` with no prompt; **with** the rules above it asked the operator first. If you
 want the widening commands to be yours only, put them under `deny` instead and run them yourself.
 
+## The profile and common commands
+
+```
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] profile show [<name>]
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] profile create <name>
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] profile add-project <name> <dir>
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] profile remove-project <name> <dir>
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] profile add-server <name> <server>...
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] profile remove-server <name> <server>...
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] profile delete <name> [--force]
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] common add <server>...
+mcp-lazy-gateway [--config PATH] [--state-dir DIR] common remove <server>...
+```
+
+They manage `profiles` and the top-level `common` list so that nobody has to read servers.json, which holds
+tokens.
+
+- `show` prints, per profile, its projects, its servers and its `overrides` lists, then `common`; with a name
+  only that profile. It never prints header, env or argument values, url paths or queries. Read-only, no audit.
+- `create` makes an empty profile; an existing name is an error. Profiles are only made by `create`: every other
+  verb on a profile that does not exist is an error, so a typo never creates one.
+- `add-project` binds a directory to a profile. The directory (relative to the working directory, symlinks
+  resolved) is stored canonicalized, the way the working-directory selection compares it, and must exist. A
+  directory that already belongs to **another** profile is an error naming that profile (a project belongs to
+  one profile; to move it, `remove-project` there first). One already in the same profile is a no-op with a
+  message.
+- `remove-project` unbinds a directory, given in any form that resolves to the stored one; a directory that is
+  not there is an error.
+- `add-server` / `common add` add servers (widen). An unknown server is an error; a server that is already there
+  is a no-op with a message. `remove-server` / `common remove` remove servers; one that is not there is an
+  error. A server whose profile `overrides` would be left without the server is refused by the loader.
+- `delete` removes an empty profile. A profile with projects, servers or overrides is refused unless `--force`;
+  with `--force` the "before" output and the audit record show everything that was removed. Servers under
+  `servers` are never touched by these commands.
+
+The mechanics are those of the [policy command](#the-policy-command): an exclusive `flock` on
+`servers.json.lock`, only the `profiles` / `common` keys changed, the result validated with the gateway's own
+loader (a file the loader rejects, for instance one with an unknown key, is refused and left unchanged), a 0600
+temp file, fsync and rename, the profile (or `common`) printed before and after, and a hash-linked
+`profile-edit` audit record (profile or `"common"`, op, args, pid, and for `delete` what was removed) in a new
+audit file in the state dir, shown by `mcp_log kind=audit` in every profile.
+
+**Restart after an edit.** The profile of a gateway is chosen once, when it starts. Hot reload picks up the new
+servers lists of the running profile, but a gateway never switches profiles: after binding or unbinding a
+project, restart the Claude Code sessions concerned. Every successful edit prints this reminder.
+
+Suggested Claude Code rules, next to the `policy` ones (the `deny` on reading and editing servers.json stays):
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(mcp-lazy-gateway profile show:*)",
+      "Bash(mcp-lazy-gateway profile create:*)",
+      "Bash(mcp-lazy-gateway profile add-project:*)",
+      "Bash(mcp-lazy-gateway profile add-server:*)",
+      "Bash(mcp-lazy-gateway common add:*)",
+      "Bash(mcp-lazy-gateway * profile show *)",
+      "Bash(mcp-lazy-gateway * profile create *)",
+      "Bash(mcp-lazy-gateway * profile add-project *)",
+      "Bash(mcp-lazy-gateway * profile add-server *)",
+      "Bash(mcp-lazy-gateway * common add *)"
+    ],
+    "ask": [
+      "Bash(mcp-lazy-gateway profile remove-project:*)",
+      "Bash(mcp-lazy-gateway profile remove-server:*)",
+      "Bash(mcp-lazy-gateway profile delete:*)",
+      "Bash(mcp-lazy-gateway common remove:*)",
+      "Bash(mcp-lazy-gateway * profile remove-project *)",
+      "Bash(mcp-lazy-gateway * profile remove-server *)",
+      "Bash(mcp-lazy-gateway * profile delete *)",
+      "Bash(mcp-lazy-gateway * common remove *)"
+    ],
+    "deny": [
+      "Read(~/.config/mcp-lazy-gateway/servers.json)",
+      "Edit(~/.config/mcp-lazy-gateway/servers.json)"
+    ]
+  }
+}
+```
+
+`add-server` and `common add` widen what a profile can reach; they are allowed here because the servers
+themselves, and their policies, can only be added by hand or by `import-claude`. Move them to `ask` if a
+model should not choose which of your configured servers it sees.
+
 ## The four tools
 
 | tool | arguments | what it does |
@@ -383,6 +469,7 @@ is `genesis` (profile, config hash, version, pid, and how the profile was select
 - `policy-deny`.
 - `policy-edit`: written by the [policy command](#the-policy-command) to a file of its own, whose genesis has
   `"source": "cli"` and `profile: null`.
+- `profile-edit`: written the same way by the [profile and common commands](#the-profile-and-common-commands).
 
 Call records carry server, PROD flag, profile, tool, argument key names and serialized size, never values.
 

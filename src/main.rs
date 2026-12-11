@@ -11,6 +11,7 @@ use mcp_lazy_gateway::gateway::Gateway;
 use mcp_lazy_gateway::import::{self, ImportOpts};
 use mcp_lazy_gateway::log::{default_state_dir, ProfileLog};
 use mcp_lazy_gateway::policycli::{self, PolicyOp};
+use mcp_lazy_gateway::profilecli::{self, ProfileOp};
 use mcp_lazy_gateway::scrub::Scrubber;
 use mcp_lazy_gateway::server::GatewayServer;
 use rmcp::{transport::stdio, ServiceExt};
@@ -20,7 +21,7 @@ use serde_json::json;
 #[command(name = "mcp-lazy-gateway", version, about)]
 struct Cli {
     /// Path to servers.json (default: ~/.config/mcp-lazy-gateway/servers.json); for
-    /// import-claude and policy the file that is edited
+    /// import-claude, policy, profile and common the file that is edited
     #[arg(long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
 
@@ -66,6 +67,18 @@ enum Command {
         #[command(subcommand)]
         action: PolicyAction,
     },
+    /// Show or edit the profiles (projects and servers) with an audit record; running
+    /// gateways keep their profile until restarted
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+    /// Edit the top-level `common` server list (visible in every profile) with an audit
+    /// record
+    Common {
+        #[command(subcommand)]
+        action: CommonAction,
+    },
     /// Verify the hash chain of an audit file; exit 0 if intact, 1 if broken
     AuditVerify {
         /// The audit-*.jsonl file
@@ -94,6 +107,84 @@ enum PolicyAction {
     },
     /// Remove the allow and deny lists of a server: every tool is allowed (widens)
     Reset { server: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum ProfileAction {
+    /// Print the projects and servers of one profile, or of all profiles and `common`
+    Show {
+        /// The profile (default: all)
+        name: Option<String>,
+    },
+    /// Create an empty profile
+    Create { name: String },
+    /// Bind a project directory (stored canonicalized) to a profile
+    AddProject { name: String, dir: PathBuf },
+    /// Unbind a project directory from a profile
+    RemoveProject { name: String, dir: PathBuf },
+    /// Add servers to a profile (widens)
+    AddServer {
+        name: String,
+        #[arg(required = true, num_args = 1..)]
+        servers: Vec<String>,
+    },
+    /// Remove servers from a profile
+    RemoveServer {
+        name: String,
+        #[arg(required = true, num_args = 1..)]
+        servers: Vec<String>,
+    },
+    /// Delete an empty profile; --force deletes one with projects, servers or overrides
+    Delete {
+        name: String,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CommonAction {
+    /// Add servers to `common` (widens every profile)
+    Add {
+        #[arg(required = true, num_args = 1..)]
+        servers: Vec<String>,
+    },
+    /// Remove servers from `common`
+    Remove {
+        #[arg(required = true, num_args = 1..)]
+        servers: Vec<String>,
+    },
+}
+
+/// Run a `profile` / `common` command and print its result.
+fn run_profile(
+    cmd: &str,
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    op: ProfileOp,
+) -> ExitCode {
+    let paths = || -> Result<(PathBuf, PathBuf), String> {
+        let config = config.map_or_else(default_config_path, Ok)?;
+        let state_dir = state_dir.map_or_else(default_state_dir, Ok)?;
+        Ok((config, state_dir))
+    };
+    let (config, state_dir) = match paths() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mcp-lazy-gateway: {cmd}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match profilecli::run(&config, &state_dir, &op) {
+        Ok(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("mcp-lazy-gateway: {cmd}: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn default_config_path() -> Result<PathBuf, String> {
@@ -174,6 +265,27 @@ async fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        Some(Command::Profile { action }) => {
+            let op = match action {
+                ProfileAction::Show { name } => ProfileOp::Show(name),
+                ProfileAction::Create { name } => ProfileOp::Create(name),
+                ProfileAction::AddProject { name, dir } => ProfileOp::AddProject(name, dir),
+                ProfileAction::RemoveProject { name, dir } => ProfileOp::RemoveProject(name, dir),
+                ProfileAction::AddServer { name, servers } => ProfileOp::AddServer(name, servers),
+                ProfileAction::RemoveServer { name, servers } => {
+                    ProfileOp::RemoveServer(name, servers)
+                }
+                ProfileAction::Delete { name, force } => ProfileOp::Delete { name, force },
+            };
+            run_profile("profile", cli.config, cli.state_dir, op)
+        }
+        Some(Command::Common { action }) => {
+            let op = match action {
+                CommonAction::Add { servers } => ProfileOp::CommonAdd(servers),
+                CommonAction::Remove { servers } => ProfileOp::CommonRemove(servers),
+            };
+            run_profile("common", cli.config, cli.state_dir, op)
         }
         Some(Command::AuditVerify { file }) => match audit::verify_file(&file) {
             Ok(n) => {
