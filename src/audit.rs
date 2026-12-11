@@ -13,7 +13,8 @@
 //! the profile was selected) whose `prev` is 64 zeros.
 //!
 //! The `policy` CLI writes a file of its own per edit (genesis with `"source": "cli"` and
-//! `profile: null`, then one `policy-edit` record); `mcp_log kind=audit` shows such files in
+//! `profile: null`, then one `policy-edit` record; the `profile` and `common` verbs likewise
+//! with one `profile-edit` record); `mcp_log kind=audit` shows such files in
 //! every profile.
 //!
 //! Records never carry argument values: only key names and the serialized size. All text is
@@ -283,6 +284,28 @@ impl FileAudit {
         self.append("policy-edit", data)
     }
 
+    /// A `profile-edit` record of the `profile` / `common` CLI: the profile (or
+    /// `"common"`), the operation, its arguments and, for `profile delete`, what was
+    /// removed. An `Err` means it was not written.
+    pub fn profile_edit(
+        &self,
+        profile: &str,
+        op: &str,
+        args: &[String],
+        removed: Option<Value>,
+    ) -> Result<(), String> {
+        let mut data = json!({
+            "profile": self.sc(profile),
+            "op": op,
+            "args": args.iter().map(|a| self.sc(a)).collect::<Vec<_>>(),
+            "pid": std::process::id(),
+        });
+        if let Some(r) = removed {
+            data["removed"] = logview::map_strings(r, &|s| self.sc(s));
+        }
+        self.append("profile-edit", data)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -393,12 +416,13 @@ pub struct VerifyError {
     pub reason: String,
 }
 
-const KINDS: [&str; 5] = [
+const KINDS: [&str; 6] = [
     "reload",
     "call-started",
     "call-finished",
     "policy-deny",
     "policy-edit",
+    "profile-edit",
 ];
 
 /// Split a record line into (body, hash) without re-serializing.

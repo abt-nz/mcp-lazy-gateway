@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `profile show|create|add-project|remove-project|add-server|remove-server|delete` and `common add|remove`:
+  manage profiles and the `common` list without reading servers.json. Same mechanics as `policy` (flock,
+  loader validation, atomic 0600 write, before/after without secrets) and a hash-linked `profile-edit` audit
+  record. Project directories are stored canonicalized; a directory bound to another profile is refused;
+  `delete` of a non-empty profile needs `--force`. Running sessions keep their profile until restarted.
+
 ### Changed
 
 - Publishing to crates.io now uses Trusted Publishing (OIDC) instead of a stored token.

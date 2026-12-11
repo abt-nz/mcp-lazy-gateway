@@ -43,10 +43,10 @@ pub fn lock_path(config: &Path) -> PathBuf {
 }
 
 /// An exclusive `flock` held until drop.
-struct Lock(File);
+pub(crate) struct Lock(File);
 
 impl Lock {
-    fn take(config: &Path) -> Result<Self, String> {
+    pub(crate) fn take(config: &Path) -> Result<Self, String> {
         let path = lock_path(config);
         let file = OpenOptions::new()
             .read(true)
@@ -80,7 +80,7 @@ impl Drop for Lock {
     }
 }
 
-fn list(v: &[String]) -> String {
+pub(crate) fn list(v: &[String]) -> String {
     let items: Vec<String> = v.iter().map(|g| format!("{g:?}")).collect();
     format!("[{}]", items.join(", "))
 }
@@ -127,14 +127,14 @@ fn unknown_server(name: &str, cfg: &Config) -> String {
     )
 }
 
-fn load(config_path: &Path) -> Result<(String, Config), String> {
+pub(crate) fn load(config_path: &Path) -> Result<(String, Config), String> {
     let text = config::read_text_checked(config_path).map_err(|e| e.to_string())?;
     let cfg = config::parse_config(&text, &config_path.display().to_string())
         .map_err(|e| format!("{e}; fix the file first"))?;
     Ok((text, cfg))
 }
 
-fn scrubber_for(cfg: &Config) -> Scrubber {
+pub(crate) fn scrubber_for(cfg: &Config) -> Scrubber {
     let s = Scrubber::new();
     for srv in cfg.servers.values() {
         if let Some((_, q)) = srv.url.as_deref().and_then(|u| u.split_once('?')) {

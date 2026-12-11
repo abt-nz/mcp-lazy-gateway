@@ -12,6 +12,7 @@ pub mod log;
 pub mod logview;
 pub mod policy;
 pub mod policycli;
+pub mod profilecli;
 pub mod registry;
 pub mod scrub;
 pub mod server;
