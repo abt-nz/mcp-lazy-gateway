@@ -768,6 +768,17 @@ fn release_builds_three_static_targets_and_a_release_with_checksums() {
 
 /// Extract the `verify` step script and run it for a tag against a Cargo.toml version.
 fn run_verify(ref_type: &str, ref_name: &str, cargo_version: &str) -> (bool, String, String) {
+    let changelog = format!("# Changelog\n\n## [{cargo_version}]\n\n- entry\n");
+    run_verify_with(ref_type, ref_name, cargo_version, &changelog)
+}
+
+/// Same, with explicit CHANGELOG.md contents (final tags need a `## [X.Y.Z]` section).
+fn run_verify_with(
+    ref_type: &str,
+    ref_name: &str,
+    cargo_version: &str,
+    changelog: &str,
+) -> (bool, String, String) {
     let w = release();
     let lines: Vec<&str> = w.lines().collect();
     let id = lines
@@ -798,6 +809,7 @@ fn run_verify(ref_type: &str, ref_name: &str, cargo_version: &str) -> (bool, Str
         format!("[package]\nname = \"x\"\nversion = \"{cargo_version}\"\n"),
     )
     .unwrap();
+    fs::write(dir.path("CHANGELOG.md"), changelog).unwrap();
     fs::write(dir.path("s.sh"), script).unwrap();
     let out = dir.path("out");
     fs::write(&out, "").unwrap();
@@ -846,6 +858,11 @@ fn release_tag_versus_cargo_version_rule_is_enforced() {
         assert!(!ok, "{tag} vs {ver} must fail (out {out})");
         assert!(!out.contains("final=true"), "{tag}");
     }
+    // a final tag without its CHANGELOG section must not release; an rc tag need not have one
+    let (ok, out, _l) = run_verify_with("tag", "v0.1.0", "0.1.0", "# Changelog\n\n## [0.0.9]\n");
+    assert!(!ok && !out.contains("final=true"), "{out}");
+    let (ok, out, _l) = run_verify_with("tag", "v0.1.0-rc1", "0.1.0", "# Changelog\n");
+    assert!(ok && out.contains("prerelease=true"), "{out}");
     // a non-tag run never releases
     let (ok, out, _l) = run_verify("branch", "main", "0.1.0");
     assert!(ok);
