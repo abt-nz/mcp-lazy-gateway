@@ -553,7 +553,7 @@ fn readme_covers_the_required_topics() {
         "not sent",
         "nonce",
         "crates-io",
-        "CARGO_REGISTRY_TOKEN",
+        "Trusted Publishing",
         "SSE",
         "OAuth",
         "Windows",
@@ -718,12 +718,18 @@ fn release_permissions_are_minimal() {
     assert!(top.contains("permissions:\n  contents: read"));
     assert_eq!(w.matches("contents: write").count(), 1);
     assert!(job_block(&w, "release").contains("contents: write"));
-    for j in ["verify", "build", "publish"] {
+    for j in ["verify", "build"] {
         assert!(
             !job_block(&w, j).contains("write"),
             "job {j} must not write"
         );
     }
+    // publish authenticates by OIDC (Trusted Publishing): `id-token: write` only.
+    let p = job_block(&w, "publish");
+    assert!(p.contains("id-token: write"));
+    assert!(!p.contains("contents: write"));
+    assert_eq!(p.matches("write").count(), 1, "publish may only write id-token");
+    assert!(!w.contains("secrets.CARGO_REGISTRY_TOKEN"));
 }
 
 #[test]
