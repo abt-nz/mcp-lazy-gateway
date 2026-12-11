@@ -79,7 +79,11 @@ impl Fx {
     fn fail(&self, args: &[&str]) -> String {
         let before = self.bytes();
         let o = self.run(args);
-        assert!(!o.status.success(), "{args:?} should fail: {}", s(&o.stdout));
+        assert!(
+            !o.status.success(),
+            "{args:?} should fail: {}",
+            s(&o.stdout)
+        );
         assert_eq!(before, self.bytes(), "{args:?}: file changed on failure");
         s(&o.stderr)
     }
@@ -119,7 +123,13 @@ fn canon(p: &Path) -> String {
 }
 
 fn no_secrets(t: &str) {
-    for c in [HEADER_CANARY, ENV_CANARY, URL_CANARY, QUERY_CANARY, "Authorization"] {
+    for c in [
+        HEADER_CANARY,
+        ENV_CANARY,
+        URL_CANARY,
+        QUERY_CANARY,
+        "Authorization",
+    ] {
         assert!(!t.contains(c), "secret {c:?} leaked: {t}");
     }
 }
@@ -137,7 +147,10 @@ fn show_lists_profiles_and_common_without_any_secret() {
     no_secrets(&err);
     let one = f.ok(&["profile", "show", "p1"]);
     assert!(one.contains("p1") && one.contains("proj1"), "{one}");
-    assert!(!one.contains("p2") && !one.contains("full"), "only the named profile: {one}");
+    assert!(
+        !one.contains("p2") && !one.contains("full"),
+        "only the named profile: {one}"
+    );
     no_secrets(&one);
     let full = f.ok(&["profile", "show", "full"]);
     no_secrets(&full);
@@ -153,8 +166,8 @@ fn create_makes_an_empty_profile_and_rejects_a_duplicate() {
     let v = f.json();
     let p = &v["profiles"]["newp"];
     assert!(p.is_object());
-    assert!(p["projects"].as_array().map_or(true, |a| a.is_empty()));
-    assert!(p["servers"].as_array().map_or(true, |a| a.is_empty()));
+    assert!(p["projects"].as_array().is_none_or(|a| a.is_empty()));
+    assert!(p["servers"].as_array().is_none_or(|a| a.is_empty()));
     assert!(config::load(&f.cfg, Some("newp")).is_ok());
     let e = f.fail(&["profile", "create", "newp"]);
     assert!(e.contains("newp"), "{e}");
@@ -181,23 +194,47 @@ fn add_and_remove_project_canonicalize_relative_and_symlink_paths() {
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", s(&o.stderr));
-    assert_eq!(f.json()["profiles"]["p2"]["projects"], json!([canon(&f.d.path("proj2"))]));
+    assert_eq!(
+        f.json()["profiles"]["p2"]["projects"],
+        json!([canon(&f.d.path("proj2"))])
+    );
 
     // symlink: stored canonicalized
     std::fs::create_dir_all(f.d.path("proj3")).unwrap();
     symlink(f.d.path("proj3"), f.d.path("link3")).unwrap();
-    f.ok(&["profile", "add-project", "p2", &f.d.path("link3").display().to_string()]);
+    f.ok(&[
+        "profile",
+        "add-project",
+        "p2",
+        &f.d.path("link3").display().to_string(),
+    ]);
     let projs = f.json()["profiles"]["p2"]["projects"].clone();
-    assert!(projs.as_array().unwrap().contains(&json!(canon(&f.d.path("proj3")))), "{projs}");
+    assert!(
+        projs
+            .as_array()
+            .unwrap()
+            .contains(&json!(canon(&f.d.path("proj3")))),
+        "{projs}"
+    );
 }
 
 #[test]
 fn add_project_symlink_to_other_profiles_dir_is_a_conflict_naming_it() {
     let f = fx();
     symlink(f.d.path("proj1"), f.d.path("link1")).unwrap();
-    let e = f.fail(&["profile", "add-project", "p2", &f.d.path("link1").display().to_string()]);
+    let e = f.fail(&[
+        "profile",
+        "add-project",
+        "p2",
+        &f.d.path("link1").display().to_string(),
+    ]);
     assert!(e.contains("p1"), "names the other profile: {e}");
-    let e = f.fail(&["profile", "add-project", "p2", &f.d.path("proj1").display().to_string()]);
+    let e = f.fail(&[
+        "profile",
+        "add-project",
+        "p2",
+        &f.d.path("proj1").display().to_string(),
+    ]);
     assert!(e.contains("p1"), "{e}");
     assert!(f.audits().is_empty() && f.profile_edits().is_empty());
 }
@@ -213,20 +250,33 @@ fn add_project_is_idempotent_and_missing_profile_errors() {
     let _ = o;
     let e = f.fail(&["profile", "add-project", "ghost", &p1]);
     assert!(e.contains("ghost"), "{e}");
-    assert!(f.json()["profiles"].get("ghost").is_none(), "a typo never creates a profile");
+    assert!(
+        f.json()["profiles"].get("ghost").is_none(),
+        "a typo never creates a profile"
+    );
 }
 
 #[test]
 fn remove_project_works_and_errors_when_absent_or_profile_missing() {
     let f = fx();
     let p1 = f.d.path("proj1").display().to_string();
-    let e = f.fail(&["profile", "remove-project", "p1", &f.d.path("proj2").display().to_string()]);
+    let e = f.fail(&[
+        "profile",
+        "remove-project",
+        "p1",
+        &f.d.path("proj2").display().to_string(),
+    ]);
     assert!(!e.is_empty());
     let e = f.fail(&["profile", "remove-project", "ghost", &p1]);
     assert!(e.contains("ghost"), "{e}");
     // via a symlink to the stored directory
     symlink(f.d.path("proj1"), f.d.path("link1")).unwrap();
-    f.ok(&["profile", "remove-project", "p1", &f.d.path("link1").display().to_string()]);
+    f.ok(&[
+        "profile",
+        "remove-project",
+        "p1",
+        &f.d.path("link1").display().to_string(),
+    ]);
     assert_eq!(f.json()["profiles"]["p1"]["projects"], json!([]));
     f.fail(&["profile", "remove-project", "p1", &p1]);
 }
@@ -268,7 +318,10 @@ fn delete_refuses_non_empty_without_force_and_force_removes_only_that_profile() 
     let rec = f.profile_edits();
     let last = rec.last().unwrap();
     assert_eq!(last["data"]["profile"], "full");
-    assert!(last.to_string().contains("docs"), "audit records what was removed: {last}");
+    assert!(
+        last.to_string().contains("docs"),
+        "audit records what was removed: {last}"
+    );
     f.ok(&["profile", "delete", "p1", "--force"]);
     let e = f.fail(&["profile", "delete", "ghost", "--force"]);
     assert!(e.contains("ghost"), "{e}");
@@ -299,7 +352,10 @@ fn other_keys_and_other_profiles_are_preserved() {
     f.ok(&["common", "add", "b"]);
     let after = f.json();
     assert_eq!(after["servers"], before["servers"]);
-    assert_eq!(after["profiles"]["p1"], before["profiles"]["p1"], "other profile kept");
+    assert_eq!(
+        after["profiles"]["p1"], before["profiles"]["p1"],
+        "other profile kept"
+    );
     assert_eq!(after["profiles"]["full"], before["profiles"]["full"]);
     let mut a = after.clone();
     let mut b = before.clone();
@@ -339,7 +395,10 @@ fn edits_are_audited_hash_linked_and_visible_in_mcp_log() {
     let sel = logview::read_audit(
         &f.state,
         None,
-        &Filter { lines: 50, ..Default::default() },
+        &Filter {
+            lines: 50,
+            ..Default::default()
+        },
         &|x: &str| x.to_string(),
     );
     assert!(sel.entries.iter().any(|e| e["kind"] == "profile-edit"));
@@ -353,13 +412,19 @@ fn edits_are_audited_hash_linked_and_visible_in_mcp_log() {
 fn file_keeps_mode_0600_and_a_success_prints_the_restart_reminder() {
     let f = fx();
     let out = f.ok(&["profile", "add-server", "p2", "b"]);
-    assert_eq!(std::fs::metadata(&f.cfg).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&f.cfg).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     assert!(out.to_lowercase().contains("restart"), "{out}");
     no_secrets(&out);
     let lock = f.d.path("servers.json.lock");
     assert!(lock.is_file());
     f.ok(&["profile", "create", "w"]);
-    assert_eq!(std::fs::metadata(&f.cfg).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&f.cfg).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }
 
 // The fixture first carried an unknown top-level key and an unknown profile key. The

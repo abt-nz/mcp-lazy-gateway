@@ -115,7 +115,10 @@ pub fn run(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<Strin
         let mut out = String::new();
         match name {
             Some(n) => {
-                let p = cfg.profiles.get(n).ok_or_else(|| unknown_profile(n, &cfg))?;
+                let p = cfg
+                    .profiles
+                    .get(n)
+                    .ok_or_else(|| unknown_profile(n, &cfg))?;
                 out.push_str(&describe_profile(n, p, ""));
             }
             None => {
@@ -194,11 +197,9 @@ fn edit(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<String, 
         | ProfileOp::RemoveServer(_, s)
         | ProfileOp::CommonAdd(s)
         | ProfileOp::CommonRemove(s) => check_names(&format!("{cmd} {verb}"), s)?,
-        ProfileOp::Create(n) if !config::valid_name(n) => {
-            return Err(format!(
-                "profile name {n:?} is not valid (lowercase letters, digits, `_` and `-`, at most 64)"
-            ))
-        }
+        ProfileOp::Create(n) if !config::valid_name(n) => return Err(format!(
+            "profile name {n:?} is not valid (lowercase letters, digits, `_` and `-`, at most 64)"
+        )),
         _ => {}
     }
     // Resolve the directory before taking the lock: it does not depend on the file.
@@ -445,8 +446,7 @@ fn apply(
         ProfileOp::RemoveProject(name, _) => {
             let dir = dir.ok_or("no directory")?;
             let key = PathBuf::from(dir);
-            let matches =
-                |proj: &str| proj == dir || config::project_key(Path::new(proj)) == key;
+            let matches = |proj: &str| proj == dir || config::project_key(Path::new(proj)) == key;
             let p = &cfg.profiles[name];
             if !p.projects.iter().any(|proj| matches(proj)) {
                 return Err(format!(
@@ -470,9 +470,7 @@ fn apply(
         }
         ProfileOp::Delete { name, force } => {
             let raw = Value::Object(raw_profile(obj, name)?.clone());
-            let non_empty = raw
-                .as_object()
-                .is_some_and(|o| o.values().any(has_content));
+            let non_empty = raw.as_object().is_some_and(|o| o.values().any(has_content));
             if non_empty && !force {
                 return Err(format!(
                     "profile {name:?} is not empty:\n{}refusing to delete it without --force; nothing changed",
@@ -484,7 +482,11 @@ fn apply(
                 .ok_or("`profiles` is not an object in the file")?
                 .remove(name);
             Ok(Change {
-                args: if *force { vec!["--force".into()] } else { vec![] },
+                args: if *force {
+                    vec!["--force".into()]
+                } else {
+                    vec![]
+                },
                 notes: String::new(),
                 removed: Some(raw),
             })
