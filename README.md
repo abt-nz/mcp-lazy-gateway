@@ -226,11 +226,15 @@ what keeps a model from widening its own rights is Claude Code's permission sett
   "permissions": {
     "allow": [
       "Bash(mcp-lazy-gateway policy show:*)",
-      "Bash(mcp-lazy-gateway policy deny:*)"
+      "Bash(mcp-lazy-gateway policy deny:*)",
+      "Bash(mcp-lazy-gateway * policy show *)",
+      "Bash(mcp-lazy-gateway * policy deny *)"
     ],
     "ask": [
       "Bash(mcp-lazy-gateway policy undeny:*)",
-      "Bash(mcp-lazy-gateway policy reset:*)"
+      "Bash(mcp-lazy-gateway policy reset:*)",
+      "Bash(mcp-lazy-gateway * policy undeny *)",
+      "Bash(mcp-lazy-gateway * policy reset *)"
     ],
     "deny": [
       "Read(~/.config/mcp-lazy-gateway/servers.json)",
@@ -240,8 +244,10 @@ what keeps a model from widening its own rights is Claude Code's permission sett
 }
 ```
 
-Whether an `ask` rule still prompts when Claude Code runs in auto mode is **unverified**: check it on your
-version before you rely on it; if in doubt, put `undeny` and `reset` under `deny` and run them yourself.
+The second form of each rule covers global flags before the subcommand
+(`mcp-lazy-gateway --config ... policy undeny ...`). Checked with Claude Code in auto mode: **without** an `ask`
+rule, auto mode ran `policy undeny` with no prompt; **with** the rules above it asked the operator first. If you
+want the widening commands to be yours only, put them under `deny` instead and run them yourself.
 
 ## The four tools
 
