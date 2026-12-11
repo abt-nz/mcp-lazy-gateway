@@ -491,6 +491,8 @@ the Cargo version; rc tags do not change the Cargo version). It runs on GitHub-h
 are static and that the dependency tree has no OpenSSL or native-tls, and attaches `.tar.gz`, `.sha256` files and a
 `SHA256SUMS` to the release.
 
+Release notes come from the matching section of [CHANGELOG.md](CHANGELOG.md); a final tag fails if it has none.
+
 The publish job runs only for final tags and uses the GitHub environment **`crates-io`**. Before the first final
 release the repository owner creates that environment, adds required reviewers (manual approval of each publish)
 and the secret `CARGO_REGISTRY_TOKEN` (a crates.io token scoped to this crate). `cargo publish --dry-run --locked`

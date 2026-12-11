@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-11
+
+First release.
+
+### Added
+
+- Four tools with static descriptions, however many children sit behind the gateway: `mcp_servers`,
+  `mcp_tools`, `mcp_call` and `mcp_log`. Children are connected lazily, on first use, and only the tools the
+  model asks for are described to it.
+- Profiles. The profile is chosen once, when the gateway starts: by `--profile NAME`, otherwise by the longest
+  `projects` entry that contains the working directory (compared component-wise), otherwise no profile. A
+  `common` list of servers is visible in every profile, including when none is selected.
+- Policy: per-server `allow` and `deny` lists with `*` and `?` globs, deny beats allow, and profile `overrides`
+  that can narrow but never widen. A missing `allow` allows every tool.
+- The `policy` command (`show`, `deny`, `undeny`, `reset`): edits `deny` and `allow` of a server under a file
+  lock and writes a `policy-edit` audit record.
+- Hot reload: the config is re-checked on every tool call and applied without restarting the client. An invalid
+  file is rejected and the old config stays in force.
+- `import-claude`: copies HTTP MCP servers from a Claude Code config into the gateway config, optionally
+  creating or extending a profile.
+- Hash-linked audit log written to the state directory, and `audit-verify` to check a file's chain.
+- Call rules: a sent call is never sent again (no replay), `timeout_s` and cancellation handling, and an
+  explicit "outcome unknown" error when a sent call may have executed.
+- Secret scrubbing of text the gateway writes itself (errors, `mcp_servers`, `mcp_tools` gateway fields,
+  `mcp_log`, the audit file, the profile log and `import-claude` output). Child results and `mcp_call`
+  arguments are not changed.
+- Release targets: Linux x86_64 and aarch64 (static musl binaries) and macOS aarch64, attached to the GitHub
+  release with SHA-256 sums, plus publication to crates.io.
+
+### Upgrading from 0.1.0-rc builds
+
+- A server marked `prod` with no `allow` list is now allow-all (in early release candidates it was deny-all).
+  `prod` is a label only and does not change the policy. Add `deny` globs or an explicit `allow` list to such
+  servers before upgrading.
+- Newer config fields (`common`, `projects`) are rejected by older binaries, because unknown keys are a load
+  error. After upgrading the binary, restart every Claude Code session so that no old gateway process keeps
+  reading the new file.
+- When a child returns `structuredContent`, `mcp_call` wraps it as
+  `{"gateway": {"label": ..., "meta": ...}, "result": <the child's structuredContent, unmodified>}`.
