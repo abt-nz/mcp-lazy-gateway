@@ -728,7 +728,11 @@ fn release_permissions_are_minimal() {
     let p = job_block(&w, "publish");
     assert!(p.contains("id-token: write"));
     assert!(!p.contains("contents: write"));
-    assert_eq!(p.matches("write").count(), 1, "publish may only write id-token");
+    assert_eq!(
+        p.matches("write").count(),
+        1,
+        "publish may only write id-token"
+    );
     assert!(!w.contains("secrets.CARGO_REGISTRY_TOKEN"));
 }
 
