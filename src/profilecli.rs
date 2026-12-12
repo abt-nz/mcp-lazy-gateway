@@ -629,6 +629,7 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
         ));
+        let _ = std::fs::remove_dir_all(&dir); // stale leftover from an earlier run with a reused pid
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("servers.json");
         std::fs::write(&cfg, serde_json::to_string_pretty(&root).unwrap()).unwrap();
@@ -669,7 +670,7 @@ mod tests {
         let recs = f.edits();
         let last = recs.last().expect("an audit record");
         assert!(
-            last["data"].get("fallback").map_or(true, Value::is_null),
+            last["data"].get("fallback").is_none_or(Value::is_null),
             "{last}"
         );
     }
@@ -762,7 +763,7 @@ mod tests {
         let out = f.run(ProfileOp::Delete { name: "p".into(), force: true });
         assert_widened(&f, &out, "alpha, docs, zeta");
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&f.cfg).unwrap()).unwrap();
-        assert!(root["profiles"].as_object().map_or(true, |m| m.is_empty()));
+        assert!(root["profiles"].as_object().is_none_or(|m| m.is_empty()));
     }
 
     #[test]
@@ -816,7 +817,7 @@ mod tests {
         let f = fx(json!({"servers": servers(), "common": ["alpha"]}));
         f.run(ProfileOp::CommonRemove(vec!["alpha".into()]));
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&f.cfg).unwrap()).unwrap();
-        assert!(root["common"].as_array().map_or(true, |a| a.is_empty()));
+        assert!(root["common"].as_array().is_none_or(|a| a.is_empty()));
         f.run(ProfileOp::Create("p".into()));
         let recs = f.edits();
         assert_eq!(recs.len(), 2);
