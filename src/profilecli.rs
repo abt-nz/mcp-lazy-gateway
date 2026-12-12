@@ -724,7 +724,8 @@ mod tests {
 
     #[test]
     fn deleting_the_last_profile_with_empty_common_widens() {
-        let f = fx(json!({"servers": servers(), "profiles": {"p": {"projects": [], "servers": []}}}));
+        let f =
+            fx(json!({"servers": servers(), "profiles": {"p": {"projects": [], "servers": []}}}));
         let out = f.run(ProfileOp::Delete {
             name: "p".into(),
             force: false,
