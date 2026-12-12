@@ -573,7 +573,7 @@ tools do; the gateway limits which tools run, not what they do.
 
 ## Releasing
 
-For maintainers. The version in `Cargo.toml` is the plain `X.Y.Z` (currently `0.1.0`). Tags:
+For maintainers. The version in `Cargo.toml` is the plain `X.Y.Z` (currently `0.2.0`). Tags:
 
 - `vX.Y.Z-rcN` (for example `v0.1.0-rc1`): builds the binaries and creates a GitHub **pre-release**.
 - `vX.Y.Z`: the same, then publishes to crates.io.
