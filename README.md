@@ -298,7 +298,8 @@ project, restart the Claude Code sessions concerned. Every successful edit print
 
 An edit that flips the fallback (a config with neither profiles nor `common` exposes every server to sessions that
 match no profile, otherwise only `common`), for instance deleting the last profile with an empty `common` or
-creating the first profile, adds a `WARNING:` line to the output naming the servers those sessions now see, and
+creating the first profile, adds a `WARNING:` line to the output naming the servers those sessions now see (widened) or
+lose and still see (narrowed), and
 the `profile-edit` audit record gets `"fallback": "widened"` or `"narrowed"`.
 
 Suggested Claude Code rules, next to the `policy` ones (the `deny` on reading and editing servers.json stays):

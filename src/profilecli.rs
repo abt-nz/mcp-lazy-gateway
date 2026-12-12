@@ -366,10 +366,19 @@ fn flip_warning(flip: Flip, after: &Config) -> String {
             )
         }
         Flip::Narrowed => {
-            let names: Vec<&str> = after.common.iter().map(String::as_str).collect();
+            let mut kept: Vec<&str> = after.common.iter().map(String::as_str).collect();
+            kept.sort_unstable();
+            let mut lost: Vec<&str> = after
+                .servers
+                .keys()
+                .map(String::as_str)
+                .filter(|n| !kept.contains(n))
+                .collect();
+            lost.sort_unstable();
             format!(
-                "WARNING: sessions that match no profile no longer see every server; they now see only common: {}; changes apply after a session restart\n",
-                list(names)
+                "WARNING: sessions that match no profile no longer see every server; they lose: {}; they still see only common: {}; changes apply after a session restart\n",
+                list(lost),
+                list(kept)
             )
         }
     }
@@ -689,12 +698,12 @@ mod tests {
         assert_eq!(f.edits().last().unwrap()["data"]["fallback"], "widened");
     }
 
-    fn assert_narrowed(f: &Fx, out: &str, list: &str) {
+    fn assert_narrowed(f: &Fx, out: &str, lost: &str, kept: &str) {
         let w = warning_lines(out);
         assert_eq!(w.len(), 1, "{out}");
         assert!(
             w[0].contains(&format!(
-                "sessions that match no profile no longer see every server; they now see only common: {list}"
+                "sessions that match no profile no longer see every server; they lose: {lost}; they still see only common: {kept};"
             )),
             "{}",
             w[0]
@@ -747,7 +756,7 @@ mod tests {
     fn first_profile_create_on_an_empty_config_narrows() {
         let f = fx(json!({"servers": servers()}));
         let out = f.run(ProfileOp::Create("p".into()));
-        assert_narrowed(&f, &out, "(none)");
+        assert_narrowed(&f, &out, "alpha, docs, zeta", "(none)");
         assert_clean(&out);
     }
 
@@ -755,7 +764,7 @@ mod tests {
     fn first_common_add_on_an_empty_config_narrows() {
         let f = fx(json!({"servers": servers()}));
         let out = f.run(ProfileOp::CommonAdd(vec!["alpha".into()]));
-        assert_narrowed(&f, &out, "alpha");
+        assert_narrowed(&f, &out, "docs, zeta", "alpha");
     }
 
     #[test]

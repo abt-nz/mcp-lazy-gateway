@@ -15,7 +15,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   record. Project directories are stored canonicalized; a directory bound to another profile is refused;
   `delete` of a non-empty profile needs `--force`. Running sessions keep their profile until restarted.
 - `profile` / `common` edits that flip the no-profiles-no-common fallback (unmatched sessions see every server vs
-  only `common`) print a `WARNING:` line with the server names and mark the `profile-edit` audit record with
+  only `common`) print a `WARNING:` line with the server names (on narrowing: the servers
+  unmatched sessions lose and the `common` ones they still see) and mark the `profile-edit` audit record with
   `fallback: widened|narrowed`; the edit itself is applied as before.
 
 ### Changed
