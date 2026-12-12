@@ -596,7 +596,7 @@ fn no_internal_addresses_in_public_files() {
 
 #[test]
 fn publish_metadata_and_version() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.0");
     assert_eq!(env!("CARGO_PKG_LICENSE"), "MIT");
     assert!(!env!("CARGO_PKG_DESCRIPTION").is_empty());
     assert!(env!("CARGO_PKG_REPOSITORY").starts_with("https://github.com/"));
