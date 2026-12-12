@@ -279,7 +279,14 @@ fn edit(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<String, 
         )
     })?;
     write_atomic(config_path, &new_text)?;
-    let audited = audit.profile_edit(&target, verb, &change.args, change.removed);
+    let flip = fallback_flip(&cfg, &new_cfg);
+    let audited = audit.profile_edit(
+        &target,
+        verb,
+        &change.args,
+        change.removed,
+        flip.map(Flip::as_str),
+    );
 
     let mut out = change.notes;
     let head = if is_common {
@@ -293,6 +300,9 @@ fn edit(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<String, 
         config_path.display(),
         audit.path().display()
     ));
+    if let Some(f) = flip {
+        out.push_str(&flip_warning(f, &new_cfg));
+    }
     out.push_str(RESTART_REMINDER);
     let out = scrubber.scrub(&out);
     match audited {
@@ -300,6 +310,68 @@ fn edit(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<String, 
         Err(e) => Err(format!(
             "{out}the config was changed but the profile-edit record was not written: {e}"
         )),
+    }
+}
+
+/// A change of the loader's fallback for sessions that match no profile: a config with
+/// neither profiles nor `common` exposes every server, otherwise such sessions see only
+/// `common`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flip {
+    /// Unmatched sessions went from `common` only to every server.
+    Widened,
+    /// Unmatched sessions went from every server to `common` only.
+    Narrowed,
+}
+
+impl Flip {
+    /// The value of the `fallback` field of the `profile-edit` audit record.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Flip::Widened => "widened",
+            Flip::Narrowed => "narrowed",
+        }
+    }
+}
+
+fn fallback_on(cfg: &Config) -> bool {
+    cfg.profiles.is_empty() && cfg.common.is_empty()
+}
+
+/// Whether the edit from `before` to `after` flipped the fallback; `None` when it did not.
+pub fn fallback_flip(before: &Config, after: &Config) -> Option<Flip> {
+    match (fallback_on(before), fallback_on(after)) {
+        (false, true) => Some(Flip::Widened),
+        (true, false) => Some(Flip::Narrowed),
+        _ => None,
+    }
+}
+
+/// The `WARNING:` line for a flip; server names only.
+fn flip_warning(flip: Flip, after: &Config) -> String {
+    let list = |names: Vec<&str>| {
+        if names.is_empty() {
+            "(none)".to_string()
+        } else {
+            names.join(", ")
+        }
+    };
+    match flip {
+        Flip::Widened => {
+            let mut names: Vec<&str> = after.servers.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            format!(
+                "WARNING: sessions that match no profile now see every server: {}; changes apply after a session restart\n",
+                list(names)
+            )
+        }
+        Flip::Narrowed => {
+            let names: Vec<&str> = after.common.iter().map(String::as_str).collect();
+            format!(
+                "WARNING: sessions that match no profile no longer see every server; they now see only common: {}; changes apply after a session restart\n",
+                list(names)
+            )
+        }
     }
 }
 

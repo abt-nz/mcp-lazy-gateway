@@ -286,13 +286,15 @@ impl FileAudit {
 
     /// A `profile-edit` record of the `profile` / `common` CLI: the profile (or
     /// `"common"`), the operation, its arguments and, for `profile delete`, what was
-    /// removed. An `Err` means it was not written.
+    /// removed and, when the edit flipped the no-profiles-no-common fallback, `fallback`
+    /// (`"widened"` or `"narrowed"`). An `Err` means it was not written.
     pub fn profile_edit(
         &self,
         profile: &str,
         op: &str,
         args: &[String],
         removed: Option<Value>,
+        fallback: Option<&str>,
     ) -> Result<(), String> {
         let mut data = json!({
             "profile": self.sc(profile),
@@ -302,6 +304,9 @@ impl FileAudit {
         });
         if let Some(r) = removed {
             data["removed"] = logview::map_strings(r, &|s| self.sc(s));
+        }
+        if let Some(f) = fallback {
+            data["fallback"] = json!(f);
         }
         self.append("profile-edit", data)
     }
