@@ -725,7 +725,10 @@ mod tests {
     #[test]
     fn deleting_the_last_profile_with_empty_common_widens() {
         let f = fx(json!({"servers": servers(), "profiles": {"p": {"projects": [], "servers": []}}}));
-        let out = f.run(ProfileOp::Delete { name: "p".into(), force: false });
+        let out = f.run(ProfileOp::Delete {
+            name: "p".into(),
+            force: false,
+        });
         assert_widened(&f, &out, "alpha, docs, zeta");
         assert!(out.contains(RESTART_REMINDER));
         assert_clean(&out);
@@ -760,7 +763,10 @@ mod tests {
             "servers": servers(),
             "profiles": {"p": {"projects": [], "servers": ["alpha", "docs"]}}
         }));
-        let out = f.run(ProfileOp::Delete { name: "p".into(), force: true });
+        let out = f.run(ProfileOp::Delete {
+            name: "p".into(),
+            force: true,
+        });
         assert_widened(&f, &out, "alpha, docs, zeta");
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&f.cfg).unwrap()).unwrap();
         assert!(root["profiles"].as_object().is_none_or(|m| m.is_empty()));
@@ -794,7 +800,10 @@ mod tests {
             "servers": servers(),
             "profiles": {"p": {"projects": [], "servers": []}, "q": {"projects": [], "servers": []}}
         }));
-        let out = f.run(ProfileOp::Delete { name: "p".into(), force: false });
+        let out = f.run(ProfileOp::Delete {
+            name: "p".into(),
+            force: false,
+        });
         assert_no_flip(&f, &out);
     }
 
@@ -816,6 +825,8 @@ mod tests {
     fn the_flip_edit_is_applied_and_each_flip_is_recorded() {
         let f = fx(json!({"servers": servers(), "common": ["alpha"]}));
         f.run(ProfileOp::CommonRemove(vec!["alpha".into()]));
+        // audit file names have one-second resolution; wait for a new second
+        std::thread::sleep(std::time::Duration::from_millis(1100));
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&f.cfg).unwrap()).unwrap();
         assert!(root["common"].as_array().is_none_or(|a| a.is_empty()));
         f.run(ProfileOp::Create("p".into()));
@@ -830,7 +841,10 @@ mod tests {
     #[test]
     fn widen_on_a_config_without_servers_lists_none() {
         let f = fx(json!({"servers": {}, "profiles": {"p": {"projects": [], "servers": []}}}));
-        let out = f.run(ProfileOp::Delete { name: "p".into(), force: false });
+        let out = f.run(ProfileOp::Delete {
+            name: "p".into(),
+            force: false,
+        });
         assert_widened(&f, &out, "(none)");
     }
 
