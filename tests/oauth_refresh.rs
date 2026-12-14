@@ -200,7 +200,11 @@ async fn t_r1_far_from_expiry_returns_the_stored_token() {
     let (a, _) = rig.seed_live(3600);
     let (srv, _, _) = rig.server(300);
     assert_eq!(srv.ensure_fresh().await.unwrap(), a);
-    assert_eq!(srv.current_token().as_deref(), Some(a.as_str()), "the cell holds it");
+    assert_eq!(
+        srv.current_token().as_deref(),
+        Some(a.as_str()),
+        "the cell holds it"
+    );
     assert_eq!(rig.fake.token_forms.lock().unwrap().len(), 0);
 }
 
@@ -224,19 +228,35 @@ async fn t_r2_below_the_margin_refreshes_and_rotates() {
     let form = rig.fake.token_forms.lock().unwrap()[0].clone();
     assert_eq!(form["grant_type"], "refresh_token");
     assert_eq!(form["refresh_token"], old_r);
-    assert_eq!(form["resource"], rig.resource, "the resource parameter is sent");
-    assert!(!form.contains_key("scope"), "refresh requests send no scope");
+    assert_eq!(
+        form["resource"], rig.resource,
+        "the resource parameter is sent"
+    );
+    assert!(
+        !form.contains_key("scope"),
+        "refresh requests send no scope"
+    );
     assert_eq!(form["client_id"], CLIENT_ID, "client_secret_post");
     assert_eq!(form["client_secret"], CLIENT_SECRET);
     let t = rig.tokens().unwrap();
     assert_eq!(t.access_token, new_a);
-    assert_ne!(t.refresh_token.as_deref(), Some(old_r.as_str()), "the refresh token rotated");
+    assert_ne!(
+        t.refresh_token.as_deref(),
+        Some(old_r.as_str()),
+        "the refresh token rotated"
+    );
     assert!(t.refresh_token.is_some());
     assert!(t.expires_at.unwrap() > now() + 3000);
     assert_eq!(mode(&rig.dir().join(store::TOKENS_FILE)), 0o600);
     assert_eq!(srv.current_token().as_deref(), Some(new_a.as_str()));
-    assert!(!sc.scrub(&format!("x {new_a} y")).contains(&new_a), "new token is a scrubbed secret");
-    assert!(!rig.log_text().contains(&new_a), "the log never holds a token");
+    assert!(
+        !sc.scrub(&format!("x {new_a} y")).contains(&new_a),
+        "new token is a scrubbed secret"
+    );
+    assert!(
+        !rig.log_text().contains(&new_a),
+        "the log never holds a token"
+    );
     assert!(rig.log_text().contains("token refreshed"));
 }
 
@@ -263,7 +283,11 @@ async fn t_r3_rotation_race_between_two_processes_refreshes_once() {
     let (ta, tb) = (ra.unwrap(), rb.unwrap());
     assert_eq!(ta, tb, "both get the same new token");
     assert_ne!(ta, old_a);
-    assert_eq!(rig.refresh_requests(), 1, "the second one skipped its refresh");
+    assert_eq!(
+        rig.refresh_requests(),
+        1,
+        "the second one skipped its refresh"
+    );
     assert_eq!(rig.tokens().unwrap().access_token, ta);
     assert_eq!(a.current_token(), b.current_token());
 }
@@ -297,31 +321,51 @@ async fn t_r4_does_not_skip_when_the_stored_token_is_the_rejected_one() {
 async fn t_r5_invalid_grant_needs_a_login_and_drops_the_tokens() {
     let rig = Rig::new().await;
     let (old_a, old_r) = rig.seed_live(60);
-    rig.fake
-        .next_token_error
-        .lock()
-        .unwrap()
-        .push_back((400, json!({"error": "invalid_grant", "error_description": "refresh token revoked"})));
+    rig.fake.next_token_error.lock().unwrap().push_back((
+        400,
+        json!({"error": "invalid_grant", "error_description": "refresh token revoked"}),
+    ));
     let (srv, audit, _) = rig.server(300);
     let err = srv.ensure_fresh().await.unwrap_err();
     assert!(
-        matches!(err, AuthFailure::LoginRequired { reason: LoginReason::RefreshRejected, .. }),
+        matches!(
+            err,
+            AuthFailure::LoginRequired {
+                reason: LoginReason::RefreshRejected,
+                ..
+            }
+        ),
         "{err:?}"
     );
-    assert!(!rig.dir().join(store::TOKENS_FILE).exists(), "tokens.json is deleted");
-    assert!(rig.dir().join(store::CLIENT_FILE).exists(), "client.json is kept");
+    assert!(
+        !rig.dir().join(store::TOKENS_FILE).exists(),
+        "tokens.json is deleted"
+    );
+    assert!(
+        rig.dir().join(store::CLIENT_FILE).exists(),
+        "client.json is kept"
+    );
     let ev = auth_events(&audit, "refresh-failure");
     assert_eq!(ev.len(), 1, "{ev:?}");
     assert_eq!(ev[0]["error"], "invalid_grant");
     assert_eq!(ev[0]["login_required"], true);
     assert_eq!(ev[0]["server"], "srv");
     let all = format!("{:?}", audit.events());
-    assert!(!all.contains(&old_a) && !all.contains(&old_r), "no token in the audit events");
+    assert!(
+        !all.contains(&old_a) && !all.contains(&old_r),
+        "no token in the audit events"
+    );
     assert_eq!(srv.current_token(), None, "the cell is cleared");
     // and the next attempt says there are no tokens
     let again = srv.ensure_fresh().await.unwrap_err();
     assert!(
-        matches!(again, AuthFailure::LoginRequired { reason: LoginReason::NoTokens, .. }),
+        matches!(
+            again,
+            AuthFailure::LoginRequired {
+                reason: LoginReason::NoTokens,
+                ..
+            }
+        ),
         "{again:?}"
     );
 }
@@ -338,17 +382,30 @@ async fn t_r6_invalid_client_marks_the_registration_for_renewal() {
     let (srv, audit, _) = rig.server(300);
     let err = srv.ensure_fresh().await.unwrap_err();
     assert!(
-        matches!(err, AuthFailure::LoginRequired { reason: LoginReason::ClientRejected, .. }),
+        matches!(
+            err,
+            AuthFailure::LoginRequired {
+                reason: LoginReason::ClientRejected,
+                ..
+            }
+        ),
         "{err:?}"
     );
     assert!(rig.client().needs_reregistration);
     assert!(!rig.dir().join(store::TOKENS_FILE).exists());
-    assert_eq!(auth_events(&audit, "refresh-failure")[0]["error"], "invalid_client");
+    assert_eq!(
+        auth_events(&audit, "refresh-failure")[0]["error"],
+        "invalid_client"
+    );
     // the next CLI login registers again
     assert_eq!(rig.fake.registrations(), 0);
     let info = srv.start_login(LoginOrigin::Cli).await.unwrap();
     assert_eq!(rig.fake.registrations(), 1, "a new DCR");
-    assert!(info.auth_url.contains("client_id=fake-client-"), "{}", info.auth_url);
+    assert!(
+        info.auth_url.contains("client_id=fake-client-"),
+        "{}",
+        info.auth_url
+    );
     assert!(!info.auth_url.contains(CLIENT_ID));
 }
 
@@ -365,7 +422,11 @@ async fn t_r7_a_503_with_a_valid_token_keeps_using_it() {
     let (srv, audit, _) = rig.server(300);
     assert_eq!(srv.ensure_fresh().await.unwrap(), old_a);
     assert_eq!(rig.tokens_bytes(), before, "tokens.json unchanged");
-    assert!(rig.log_text().contains("warn"), "a warning is logged: {}", rig.log_text());
+    assert!(
+        rig.log_text().contains("warn"),
+        "a warning is logged: {}",
+        rig.log_text()
+    );
     let ev = auth_events(&audit, "refresh-failure");
     assert_eq!(ev.len(), 1, "{ev:?}");
     assert_eq!(ev[0]["login_required"], false);
@@ -416,7 +477,11 @@ async fn t_r8_a_non_bearer_token_type_is_refused_and_the_file_is_unchanged() {
     let err = srv.ensure_fresh().await.unwrap_err();
     assert!(!matches!(err, AuthFailure::LoginRequired { .. }), "{err:?}");
     assert_eq!(rig.tokens_bytes(), before);
-    assert!(!err.message().contains("fake-access-mac-1"), "{}", err.message());
+    assert!(
+        !err.message().contains("fake-access-mac-1"),
+        "{}",
+        err.message()
+    );
 }
 
 #[tokio::test]
@@ -430,7 +495,11 @@ async fn t_r9_a_held_lock_gives_a_transient_error_after_the_timeout() {
     let (srv, _, _) = rig.server(300);
     let started = std::time::Instant::now();
     let err = srv.ensure_fresh().await.unwrap_err();
-    assert!(started.elapsed() >= Duration::from_millis(250), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "{:?}",
+        started.elapsed()
+    );
     match err {
         AuthFailure::Transient(m) => assert!(m.contains("lock"), "{m}"),
         other => panic!("{other:?}"),
@@ -446,7 +515,12 @@ async fn t_r9_a_held_lock_gives_a_transient_error_after_the_timeout() {
 async fn t_r10_tokens_for_another_url_are_never_used() {
     let rig = Rig::new().await;
     let (a, r) = rig.fake.mint_pair(CLIENT_ID);
-    rig.seed_tokens_for("https://a.example.com/mcp", &a, Some(&r), Some(now() + 3600));
+    rig.seed_tokens_for(
+        "https://a.example.com/mcp",
+        &a,
+        Some(&r),
+        Some(now() + 3600),
+    );
     let sc = Arc::new(Scrubber::new());
     let log = Arc::new(ProfileLog::discard(sc.clone()));
     let srv = OAuthServer::new(
@@ -459,17 +533,33 @@ async fn t_r10_tokens_for_another_url_are_never_used() {
     );
     let err = srv.ensure_fresh().await.unwrap_err();
     assert!(
-        matches!(err, AuthFailure::LoginRequired { reason: LoginReason::UrlChanged, .. }),
+        matches!(
+            err,
+            AuthFailure::LoginRequired {
+                reason: LoginReason::UrlChanged,
+                ..
+            }
+        ),
         "{err:?}"
     );
     assert_eq!(rig.refresh_requests(), 0);
     assert_eq!(rig.fake.token_forms.lock().unwrap().len(), 0);
-    assert_eq!(srv.current_token(), None, "the token is never put where it could be sent");
+    assert_eq!(
+        srv.current_token(),
+        None,
+        "the token is never put where it could be sent"
+    );
     // the same must hold when the token would need a refresh
     rig.seed_tokens_for("https://a.example.com/mcp", &a, Some(&r), Some(now() + 60));
     let err = srv.ensure_fresh().await.unwrap_err();
     assert!(
-        matches!(err, AuthFailure::LoginRequired { reason: LoginReason::UrlChanged, .. }),
+        matches!(
+            err,
+            AuthFailure::LoginRequired {
+                reason: LoginReason::UrlChanged,
+                ..
+            }
+        ),
         "{err:?}"
     );
     assert_eq!(rig.refresh_requests(), 0);
@@ -481,13 +571,25 @@ async fn t_r_no_tokens_and_expired_without_refresh_need_a_login() {
     let (srv, _, _) = rig.server(300);
     let err = srv.ensure_fresh().await.unwrap_err();
     assert!(
-        matches!(err, AuthFailure::LoginRequired { reason: LoginReason::NoTokens, .. }),
+        matches!(
+            err,
+            AuthFailure::LoginRequired {
+                reason: LoginReason::NoTokens,
+                ..
+            }
+        ),
         "{err:?}"
     );
     rig.seed_tokens("fake-access-old-1", None, Some(now() - 5));
     let err = srv.ensure_fresh().await.unwrap_err();
     assert!(
-        matches!(err, AuthFailure::LoginRequired { reason: LoginReason::ExpiredNoRefresh, .. }),
+        matches!(
+            err,
+            AuthFailure::LoginRequired {
+                reason: LoginReason::ExpiredNoRefresh,
+                ..
+            }
+        ),
         "{err:?}"
     );
     // a token below the margin but still valid, with no refresh token, is used

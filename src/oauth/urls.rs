@@ -176,7 +176,9 @@ pub fn prm_urls(mcp: &Url) -> Vec<String> {
     let path = path_no_slash(mcp);
     let mut v = Vec::new();
     if !path.is_empty() {
-        v.push(format!("{origin}/.well-known/oauth-protected-resource{path}"));
+        v.push(format!(
+            "{origin}/.well-known/oauth-protected-resource{path}"
+        ));
     }
     v.push(format!("{origin}/.well-known/oauth-protected-resource"));
     v
@@ -191,14 +193,26 @@ pub fn as_metadata_urls(issuer: &Url) -> Vec<(String, &'static str)> {
     let p = path_no_slash(issuer);
     if p.is_empty() {
         vec![
-            (format!("{origin}/.well-known/oauth-authorization-server"), RFC8414),
+            (
+                format!("{origin}/.well-known/oauth-authorization-server"),
+                RFC8414,
+            ),
             (format!("{origin}/.well-known/openid-configuration"), OIDC),
         ]
     } else {
         vec![
-            (format!("{origin}/.well-known/oauth-authorization-server{p}"), RFC8414),
-            (format!("{origin}/.well-known/openid-configuration{p}"), OIDC),
-            (format!("{origin}{p}/.well-known/openid-configuration"), OIDC),
+            (
+                format!("{origin}/.well-known/oauth-authorization-server{p}"),
+                RFC8414,
+            ),
+            (
+                format!("{origin}/.well-known/openid-configuration{p}"),
+                OIDC,
+            ),
+            (
+                format!("{origin}{p}/.well-known/openid-configuration"),
+                OIDC,
+            ),
         ]
     }
 }
@@ -256,7 +270,8 @@ fn parse_challenges(h: &str) -> Vec<RawChallenge> {
                 }
             }
             if let Some(last) = out.last_mut() {
-                last.1.push((tok, String::from_utf8_lossy(&val).into_owned()));
+                last.1
+                    .push((tok, String::from_utf8_lossy(&val).into_owned()));
             }
         } else {
             out.push((tok, Vec::new()));
@@ -324,7 +339,10 @@ mod tests {
     fn same_resource_rules() {
         let t = |a: &str, b: &str| same_resource(a, b).unwrap();
         assert!(t("https://mcp.miro.com", "https://mcp.miro.com/"));
-        assert!(t("https://H.example.com:443/mcp/", "https://h.example.com/mcp"));
+        assert!(t(
+            "https://H.example.com:443/mcp/",
+            "https://h.example.com/mcp"
+        ));
         assert!(!t("https://h/mcp", "https://h/mcp2"));
         assert!(!t("https://h/", "https://h/mcp"));
         assert!(!t("http://h/mcp", "https://h/mcp"));
@@ -399,7 +417,10 @@ mod tests {
         assert_eq!(parse_www_authenticate(&[]), None);
         let miro = r#"Bearer resource_metadata="https://mcp.miro.com/.well-known/oauth-protected-resource""#;
         let c = parse_www_authenticate(&[miro]).unwrap();
-        assert!(c.resource_metadata.unwrap().ends_with("oauth-protected-resource"));
+        assert!(c
+            .resource_metadata
+            .unwrap()
+            .ends_with("oauth-protected-resource"));
     }
 
     #[test]

@@ -139,7 +139,15 @@ pub async fn ensure_client(
     }
 
     if let Some(id) = &srv.opts.client_id {
-        let rec = new_record(disc, id.clone(), None, 0, "none", redirect_for(srv), "static");
+        let rec = new_record(
+            disc,
+            id.clone(),
+            None,
+            0,
+            "none",
+            redirect_for(srv),
+            "static",
+        );
         return Ok(Registered {
             record: rec,
             kind: "static",
@@ -228,7 +236,10 @@ fn parse_registration(
         None if secret.is_some() => "client_secret_basic",
         None => "none",
     };
-    if !matches!(method, "none" | "client_secret_post" | "client_secret_basic") {
+    if !matches!(
+        method,
+        "none" | "client_secret_post" | "client_secret_basic"
+    ) {
         return Err("registration response uses an unsupported token_endpoint_auth_method".into());
     }
     if method != "none" && secret.is_none() {
@@ -262,6 +273,9 @@ mod tests {
             pick_method(&l(&["client_secret_basic", "client_secret_post"])),
             "client_secret_post"
         );
-        assert_eq!(pick_method(&l(&["client_secret_basic"])), "client_secret_basic");
+        assert_eq!(
+            pick_method(&l(&["client_secret_basic"])),
+            "client_secret_basic"
+        );
     }
 }

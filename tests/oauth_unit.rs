@@ -36,16 +36,26 @@ fn env(insecure: bool) -> OAuthEnv {
 #[test]
 fn t_u1_same_resource_true_cases() {
     assert!(same_resource("https://mcp.miro.com", "https://mcp.miro.com/").unwrap());
-    assert!(same_resource("https://H.example.com:443/mcp/", "https://h.example.com/mcp").unwrap());
+    assert!(same_resource(
+        "https://H.example.com:443/mcp/",
+        "https://h.example.com/mcp"
+    )
+    .unwrap());
     assert!(same_resource("https://h/mcp", "https://h/mcp/").unwrap());
     assert!(same_resource("https://h/mcp?a=1", "https://h/mcp?a=1").unwrap());
-    assert_eq!(canon("https://mcp.miro.com").unwrap(), canon("https://mcp.miro.com/").unwrap());
+    assert_eq!(
+        canon("https://mcp.miro.com").unwrap(),
+        canon("https://mcp.miro.com/").unwrap()
+    );
 }
 
 #[test]
 fn t_u1_same_resource_false_cases() {
     assert!(!same_resource("https://h/mcp", "https://h/mcp2").unwrap());
-    assert!(!same_resource("https://h/", "https://h/mcp").unwrap(), "a prefix is refused");
+    assert!(
+        !same_resource("https://h/", "https://h/mcp").unwrap(),
+        "a prefix is refused"
+    );
     assert!(!same_resource("https://h/mcp", "https://h/").unwrap());
     assert!(!same_resource("http://h/mcp", "https://h/mcp").unwrap());
     assert!(!same_resource("https://h:8443/mcp", "https://h/mcp").unwrap());
@@ -148,7 +158,10 @@ fn t_u4_quoted_and_unquoted_values() {
         r#"Bearer resource_metadata="https://a.example.com/b", scope="r w""#,
     ])
     .unwrap();
-    assert_eq!(c.resource_metadata.as_deref(), Some("https://a.example.com/b"));
+    assert_eq!(
+        c.resource_metadata.as_deref(),
+        Some("https://a.example.com/b")
+    );
     assert_eq!(c.scope.as_deref(), Some("r w"));
     let c = parse_www_authenticate(&["Bearer scope=read, error=invalid_token"]).unwrap();
     assert_eq!(c.scope.as_deref(), Some("read"));
@@ -167,14 +180,20 @@ fn t_u4_other_schemes_are_skipped() {
         r#"Basic realm="x", Bearer resource_metadata="https://a.example.com/b", scope="r w""#,
     ])
     .unwrap();
-    assert_eq!(c.resource_metadata.as_deref(), Some("https://a.example.com/b"));
+    assert_eq!(
+        c.resource_metadata.as_deref(),
+        Some("https://a.example.com/b")
+    );
     assert_eq!(c.scope.as_deref(), Some("r w"));
     let c = parse_www_authenticate(&[
         r#"Basic realm="x""#,
         r#"Bearer resource_metadata="https://a.example.com/c""#,
     ])
     .unwrap();
-    assert_eq!(c.resource_metadata.as_deref(), Some("https://a.example.com/c"));
+    assert_eq!(
+        c.resource_metadata.as_deref(),
+        Some("https://a.example.com/c")
+    );
 }
 
 #[test]
@@ -210,7 +229,9 @@ fn t_u5_rfc7636_appendix_b_vector() {
 fn t_u5_verifier_and_state_shape() {
     let v = pkce::verifier().unwrap();
     assert_eq!(v.len(), 43);
-    assert!(v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    assert!(v
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
     let (a, b) = (pkce::state().unwrap(), pkce::state().unwrap());
     assert_ne!(a, b);
     assert_ne!(pkce::verifier().unwrap(), v);
@@ -231,8 +252,15 @@ fn t_u6_description_is_scrubbed_then_capped() {
     assert!(out.contains("invalid_grant"), "{out}");
     assert!(!out.contains("fake-secret-1"), "{out}");
     // "invalid_grant: " + at most 200 characters + an ellipsis
-    assert!(out.chars().count() <= "invalid_grant: ".len() + 201, "{}", out.chars().count());
-    assert!(out.chars().count() > 100, "the description is kept up to the cap");
+    assert!(
+        out.chars().count() <= "invalid_grant: ".len() + 201,
+        "{}",
+        out.chars().count()
+    );
+    assert!(
+        out.chars().count() > 100,
+        "the description is kept up to the cap"
+    );
 }
 
 #[test]
@@ -245,7 +273,10 @@ fn t_u6_secret_cut_by_the_cap_does_not_survive() {
         "error_description": format!("{}fake-secret-1{}", "a".repeat(195), "b".repeat(300)),
     });
     let out = http::oauth_error(400, &body, &sc);
-    assert!(!out.contains("fake-secret-1") && !out.contains("fake-s"), "{out}");
+    assert!(
+        !out.contains("fake-secret-1") && !out.contains("fake-s"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -399,13 +430,17 @@ fn t_u7_loose_file_is_fixed_to_0600_on_read() {
     let dir = store::server_dir(&d.0, "srv");
     store::ensure_dir(&dir).unwrap();
     let f = dir.join(store::TOKENS_FILE);
-    write_mode(&f, &serde_json::to_string(&json!({
-        "version": 1, "access_token": "fake-access-1", "refresh_token": null,
-        "token_type": "Bearer", "expires_at": null, "scope": null,
-        "issuer": "https://as.example.com/", "resource": "https://h.example.com/mcp",
-        "resource_canon": "https://h.example.com:443/mcp", "client_id": "c1", "obtained_at": 1
-    }))
-    .unwrap(), 0o644);
+    write_mode(
+        &f,
+        &serde_json::to_string(&json!({
+            "version": 1, "access_token": "fake-access-1", "refresh_token": null,
+            "token_type": "Bearer", "expires_at": null, "scope": null,
+            "issuer": "https://as.example.com/", "resource": "https://h.example.com/mcp",
+            "resource_canon": "https://h.example.com:443/mcp", "client_id": "c1", "obtained_at": 1
+        }))
+        .unwrap(),
+        0o644,
+    );
     let t: Option<Tokens> = store::read_json(&f, &discard_log()).unwrap();
     assert!(t.is_some());
     assert_eq!(mode(&f), 0o600, "permissions are fixed on read");
@@ -417,7 +452,9 @@ fn t_u7_missing_file_is_none_and_unknown_version_is_an_error() {
     let dir = store::server_dir(&d.0, "srv");
     store::ensure_dir(&dir).unwrap();
     let f = dir.join(store::TOKENS_FILE);
-    assert!(store::read_json::<Tokens>(&f, &discard_log()).unwrap().is_none());
+    assert!(store::read_json::<Tokens>(&f, &discard_log())
+        .unwrap()
+        .is_none());
     let mut t = tokens("fake-access-1");
     t.version = 99;
     write600(&f, &serde_json::to_string(&t).unwrap());
@@ -431,7 +468,9 @@ fn t_u7_missing_file_is_none_and_unknown_version_is_an_error() {
 async fn t_u7_second_lock_times_out_until_the_first_is_dropped() {
     let d = TmpDir::new("ou-lock");
     let dir = store::server_dir(&d.0, "srv");
-    let first = Lock::acquire(&dir, Duration::from_millis(300), "srv").await.unwrap();
+    let first = Lock::acquire(&dir, Duration::from_millis(300), "srv")
+        .await
+        .unwrap();
     assert_eq!(mode(&dir.join("lock")), 0o600);
     let started = std::time::Instant::now();
     let err = Lock::acquire(&dir, Duration::from_millis(300), "srv")
@@ -471,7 +510,10 @@ fn t_u8_a_valid_entry_parses() {
     let s = &cfg.servers["s"];
     assert_eq!(s.auth, Some(AuthKind::Oauth));
     let o = s.oauth.as_ref().unwrap();
-    assert_eq!(o.scopes.as_deref(), Some(&["boards:read".to_string(), "boards:write".to_string()][..]));
+    assert_eq!(
+        o.scopes.as_deref(),
+        Some(&["boards:read".to_string(), "boards:write".to_string()][..])
+    );
     assert_eq!(o.client_id.as_deref(), Some("static-1"));
     assert!(parse(oauth_server(json!({}))).is_ok());
     assert!(parse(oauth_server(json!({"url": "http://127.0.0.1:8080/mcp"}))).is_ok());
@@ -481,16 +523,21 @@ fn t_u8_a_valid_entry_parses() {
 fn t_u8_auth_on_stdio_is_an_error() {
     let e = parse(json!({"transport": "stdio", "command": "example-cmd", "auth": "oauth"}))
         .unwrap_err();
-    assert!(e.contains("auth and oauth are only valid for transport http"), "{e}");
-    let e = parse(json!({"transport": "stdio", "command": "example-cmd", "oauth": {}}))
-        .unwrap_err();
+    assert!(
+        e.contains("auth and oauth are only valid for transport http"),
+        "{e}"
+    );
+    let e =
+        parse(json!({"transport": "stdio", "command": "example-cmd", "oauth": {}})).unwrap_err();
     assert!(e.contains("only valid for transport http"), "{e}");
 }
 
 #[test]
 fn t_u8_oauth_options_need_auth() {
-    let e = parse(json!({"transport": "http", "url": "https://mcp.example.com",
-                         "oauth": {"scopes": ["a"]}}))
+    let e = parse(
+        json!({"transport": "http", "url": "https://mcp.example.com",
+                         "oauth": {"scopes": ["a"]}}),
+    )
     .unwrap_err();
     assert!(e.contains("need \"auth\": \"oauth\""), "{e}");
 }
@@ -498,8 +545,10 @@ fn t_u8_oauth_options_need_auth() {
 #[test]
 fn t_u8_authorization_header_conflicts() {
     for name in ["Authorization", "authorization", "AUTHORIZATION"] {
-        let e = parse(oauth_server(json!({"headers": {name: "Bearer fake-header-1"}})))
-            .unwrap_err();
+        let e = parse(oauth_server(
+            json!({"headers": {name: "Bearer fake-header-1"}}),
+        ))
+        .unwrap_err();
         assert!(e.contains("conflicts with"), "{name}: {e}");
         assert!(!e.contains("fake-header-1"), "{e}");
     }
@@ -538,8 +587,14 @@ fn t_u8_client_id_rules() {
             "client_id {bad:?}"
         );
     }
-    assert!(parse(oauth_server(json!({"oauth": {"client_id": "c".repeat(257)}}))).is_err());
-    assert!(parse(oauth_server(json!({"oauth": {"client_id": "c".repeat(256)}}))).is_ok());
+    assert!(parse(oauth_server(
+        json!({"oauth": {"client_id": "c".repeat(257)}})
+    ))
+    .is_err());
+    assert!(parse(oauth_server(
+        json!({"oauth": {"client_id": "c".repeat(256)}})
+    ))
+    .is_ok());
 }
 
 #[test]
@@ -580,7 +635,9 @@ fn t_u8_conn_spec_changes_with_the_oauth_options() {
     let a = spec(oauth_server(json!({"oauth": {"scopes": ["a"]}})));
     let same = spec(oauth_server(json!({"oauth": {"scopes": ["a"]}})));
     let other_scopes = spec(oauth_server(json!({"oauth": {"scopes": ["a", "b"]}})));
-    let other_client = spec(oauth_server(json!({"oauth": {"scopes": ["a"], "client_id": "c"}})));
+    let other_client = spec(oauth_server(
+        json!({"oauth": {"scopes": ["a"], "client_id": "c"}}),
+    ));
     let plain = spec(json!({"transport": "http", "url": "https://mcp.example.com"}));
     assert_eq!(a, same);
     assert_ne!(a, other_scopes, "a scope edit opens a new generation");
@@ -592,29 +649,56 @@ fn t_u8_conn_spec_changes_with_the_oauth_options() {
 
 fn file_audit(d: &TmpDir, sc: Arc<Scrubber>) -> FileAudit {
     let log = Arc::new(ProfileLog::discard(sc.clone()));
-    FileAudit::create_with(&d.0, "audit-test.jsonl", None, &"0".repeat(64), Map::new(), sc, log)
-        .unwrap()
+    FileAudit::create_with(
+        &d.0,
+        "audit-test.jsonl",
+        None,
+        &"0".repeat(64),
+        Map::new(),
+        sc,
+        log,
+    )
+    .unwrap()
 }
 
 #[test]
 fn t_u9_verify_text_accepts_all_five_new_kinds() {
     let d = TmpDir::new("ou-audit");
     let a = file_audit(&d, Arc::new(Scrubber::new()));
-    a.auth_record("login-start", json!({"server": "s", "origin": "cli", "issuer": "https://as.example.com/",
+    a.auth_record(
+        "login-start",
+        json!({"server": "s", "origin": "cli", "issuer": "https://as.example.com/",
         "auth_host": "as.example.com", "redirect_uri": "http://localhost:47613/callback",
-        "registration": "dynamic", "issuer_changed": false, "expires_in_s": 600}))
+        "registration": "dynamic", "issuer_changed": false, "expires_in_s": 600}),
+    )
+    .unwrap();
+    a.auth_record(
+        "login-complete",
+        json!({"server": "s", "ok": true, "refresh_token": true}),
+    )
+    .unwrap();
+    a.auth_record(
+        "refresh-failure",
+        json!({"server": "s", "error": "invalid_grant", "login_required": true}),
+    )
+    .unwrap();
+    a.auth_record("logout", json!({"server": "s", "forget_client": false}))
         .unwrap();
-    a.auth_record("login-complete", json!({"server": "s", "ok": true, "refresh_token": true}))
-        .unwrap();
-    a.auth_record("refresh-failure", json!({"server": "s", "error": "invalid_grant", "login_required": true}))
-        .unwrap();
-    a.auth_record("logout", json!({"server": "s", "forget_client": false})).unwrap();
-    a.auth_record("server-add", json!({"server": "s", "host": "mcp.example.com", "auth": "oauth"}))
-        .unwrap();
+    a.auth_record(
+        "server-add",
+        json!({"server": "s", "host": "mcp.example.com", "auth": "oauth"}),
+    )
+    .unwrap();
     let text = std::fs::read_to_string(a.path()).unwrap();
     let n = audit::verify_text(&text).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(n >= 5, "{n}");
-    for k in ["login-start", "login-complete", "refresh-failure", "logout", "server-add"] {
+    for k in [
+        "login-start",
+        "login-complete",
+        "refresh-failure",
+        "logout",
+        "server-add",
+    ] {
         assert!(text.contains(&format!("\"kind\":\"{k}\"")), "{k}");
     }
     assert!(text.contains("\"pid\""), "records carry the pid");
@@ -625,9 +709,13 @@ fn t_u9_verify_text_accepts_all_five_new_kinds() {
 fn t_u9_a_tampered_auth_record_fails_verification() {
     let d = TmpDir::new("ou-audit-bad");
     let a = file_audit(&d, Arc::new(Scrubber::new()));
-    a.auth_record("logout", json!({"server": "s", "forget_client": false})).unwrap();
-    a.auth_record("logout", json!({"server": "t", "forget_client": false})).unwrap();
-    let text = std::fs::read_to_string(a.path()).unwrap().replace("\"server\":\"s\"", "\"server\":\"x\"");
+    a.auth_record("logout", json!({"server": "s", "forget_client": false}))
+        .unwrap();
+    a.auth_record("logout", json!({"server": "t", "forget_client": false}))
+        .unwrap();
+    let text = std::fs::read_to_string(a.path())
+        .unwrap()
+        .replace("\"server\":\"s\"", "\"server\":\"x\"");
     assert!(audit::verify_text(&text).is_err());
 }
 
@@ -644,9 +732,16 @@ fn t_u9_auth_record_scrubs_strings() {
                "nested": {"x": ["fake-secret-1"]}}),
     )
     .unwrap();
-    AuditSink::auth_event(&a, "logout", json!({"server": "fake-secret-1", "forget_client": true}));
+    AuditSink::auth_event(
+        &a,
+        "logout",
+        json!({"server": "fake-secret-1", "forget_client": true}),
+    );
     let text = std::fs::read_to_string(a.path()).unwrap();
-    assert!(!text.contains("fake-secret-1") && !text.contains("fake-access-1"), "{text}");
+    assert!(
+        !text.contains("fake-secret-1") && !text.contains("fake-access-1"),
+        "{text}"
+    );
     assert!(audit::verify_text(&text).is_ok());
 }
 

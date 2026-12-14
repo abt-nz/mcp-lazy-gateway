@@ -238,9 +238,7 @@ impl OAuthServer {
             self,
             &disc,
             current.as_ref(),
-            old_pending
-                .as_ref()
-                .and_then(|p| p.pending_client.as_ref()),
+            old_pending.as_ref().and_then(|p| p.pending_client.as_ref()),
         )
         .await?;
 
@@ -575,9 +573,8 @@ pub async fn complete_login(env: &OAuthEnv, pasted: &str) -> Result<CompleteRepo
     let Some(state_dir) = env.state_dir.as_deref() else {
         return Err(CompleteError::plain("no state dir"));
     };
-    let url = Url::parse(pasted.trim()).map_err(|_| {
-        CompleteError::plain("not a URL; paste the full address from the browser")
-    })?;
+    let url = Url::parse(pasted.trim())
+        .map_err(|_| CompleteError::plain("not a URL; paste the full address from the browser"))?;
     let pairs = urls::query_pairs(&url);
     let Some(state) = one(&pairs, "state")? else {
         return Err(CompleteError::plain(
@@ -599,7 +596,7 @@ pub async fn complete_login(env: &OAuthEnv, pasted: &str) -> Result<CompleteRepo
         .await
         .map_err(CompleteError::plain)?;
     let pending_path = dir.join(store::PENDING_FILE);
-    let pending: PendingLogin = match store::read_json(&pending_path, &log) {
+    let pending: PendingLogin = match store::read_json::<PendingLogin>(&pending_path, &log) {
         Ok(Some(p)) if p.state == state => p,
         _ => return Err(CompleteError::plain(NO_PENDING)),
     };
@@ -697,7 +694,10 @@ pub async fn complete_login(env: &OAuthEnv, pasted: &str) -> Result<CompleteRepo
     if !(200..300).contains(&status) {
         return Err(fail(
             "token-error",
-            format!("token request failed: {}", http::oauth_error(status, &v, &sc)),
+            format!(
+                "token request failed: {}",
+                http::oauth_error(status, &v, &sc)
+            ),
         ));
     }
     let parsed = parse_token_response(&v).map_err(|m| fail("bad-token-response", m))?;
@@ -719,7 +719,8 @@ pub async fn complete_login(env: &OAuthEnv, pasted: &str) -> Result<CompleteRepo
         client_id: pending.client_id.clone(),
         obtained_at: now,
     };
-    store::write_json(&dir.join(store::TOKENS_FILE), &tokens).map_err(|e| fail("token-error", e))?;
+    store::write_json(&dir.join(store::TOKENS_FILE), &tokens)
+        .map_err(|e| fail("token-error", e))?;
     if let Some(pc) = &pending.pending_client {
         store::write_json(&dir.join(store::CLIENT_FILE), pc).map_err(|e| fail("token-error", e))?;
     }
@@ -871,9 +872,18 @@ mod tests {
     fn redirect_comparison_ignores_the_query_only() {
         let p = |s: &str| Url::parse(s).unwrap();
         let exp = "http://localhost:47613/callback";
-        assert!(same_redirect(&p("http://localhost:47613/callback?code=a"), exp));
-        assert!(!same_redirect(&p("http://localhost:47614/callback?code=a"), exp));
-        assert!(!same_redirect(&p("http://localhost:47613/other?code=a"), exp));
+        assert!(same_redirect(
+            &p("http://localhost:47613/callback?code=a"),
+            exp
+        ));
+        assert!(!same_redirect(
+            &p("http://localhost:47614/callback?code=a"),
+            exp
+        ));
+        assert!(!same_redirect(
+            &p("http://localhost:47613/other?code=a"),
+            exp
+        ));
         assert!(!same_redirect(&p("http://127.0.0.1:47613/callback"), exp));
     }
 

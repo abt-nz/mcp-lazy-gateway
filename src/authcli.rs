@@ -48,8 +48,7 @@ pub struct ServerAddArgs {
 fn shell_word(p: &Path) -> String {
     let s = p.display().to_string();
     let plain = !s.is_empty()
-        && s
-            .bytes()
+        && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/._-+=:,@%".contains(&b));
     if plain {
         s
@@ -249,7 +248,9 @@ async fn login(
         ));
     }
     if info.replaced_pending {
-        out.push_str(&format!("note: this replaces an earlier pending login of {name}\n"));
+        out.push_str(&format!(
+            "note: this replaces an earlier pending login of {name}\n"
+        ));
     }
     out.push_str(&format!("auth host: {}", info.auth_host));
     if info.auth_host != info.server_host {
@@ -264,7 +265,9 @@ async fn login(
         info.redirect_uri
     ));
     out.push_str("Copy the full address from the address bar and run:\n");
-    out.push_str(&format!("  mcp-lazy-gateway{hint} auth complete '<that address>'\n"));
+    out.push_str(&format!(
+        "  mcp-lazy-gateway{hint} auth complete '<that address>'\n"
+    ));
     let out = sc.scrub(&out);
     let data = json!({
         "server": name,
@@ -445,7 +448,10 @@ pub fn server_add(config: &Path, state_dir: &Path, a: &ServerAddArgs) -> Result<
         .as_object_mut()
         .ok_or("servers is not an object")?;
     if servers.contains_key(&a.name) {
-        return Err(format!("server {} exists; edit servers.json to change it", a.name));
+        return Err(format!(
+            "server {} exists; edit servers.json to change it",
+            a.name
+        ));
     }
     let mut entry = Map::new();
     entry.insert("transport".into(), json!("http"));

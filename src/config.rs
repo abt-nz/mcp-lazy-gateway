@@ -384,8 +384,12 @@ fn validate_server(name: &str, s: &ServerConfig) -> Result<(), String> {
 /// True for `127.0.0.0/8` and `::1` written as an IP literal (`[::1]` with brackets).
 fn is_loopback_literal(host: &str) -> bool {
     match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok_and(|a| a.is_loopback()),
-        None => host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback()),
+        Some(v6) => v6
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|a| a.is_loopback()),
+        None => host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|a| a.is_loopback()),
     }
 }
 

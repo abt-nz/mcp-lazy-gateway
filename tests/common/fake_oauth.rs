@@ -219,10 +219,7 @@ fn s256(verifier: &str) -> String {
 }
 
 fn oauth_err(status: u16, error: &str, desc: &str) -> (u16, Value) {
-    (
-        status,
-        json!({"error": error, "error_description": desc}),
-    )
+    (status, json!({"error": error, "error_description": desc}))
 }
 
 impl St {
@@ -417,7 +414,12 @@ impl St {
             .unwrap()
             .push(header.clone().unwrap_or_default());
         let grant = form.get("grant_type").cloned().unwrap_or_default();
-        *self.grants.lock().unwrap().entry(grant.clone()).or_insert(0) += 1;
+        *self
+            .grants
+            .lock()
+            .unwrap()
+            .entry(grant.clone())
+            .or_insert(0) += 1;
         if let Some(e) = self.next_token_error.lock().unwrap().pop_front() {
             return e;
         }
@@ -435,7 +437,10 @@ impl St {
                 .map(|(id, _)| id.clone())
         } else {
             let id = form.get("client_id").cloned().unwrap_or_default();
-            let ok = match clients.get(&id).map(|c| (c.method.as_str(), c.secret.as_deref())) {
+            let ok = match clients
+                .get(&id)
+                .map(|c| (c.method.as_str(), c.secret.as_deref()))
+            {
                 Some(("none", _)) => !form.contains_key("client_secret"),
                 Some(("client_secret_post", secret)) => {
                     form.get("client_secret").map(String::as_str) == secret

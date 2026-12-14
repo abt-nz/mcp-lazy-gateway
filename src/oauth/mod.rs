@@ -141,17 +141,11 @@ impl LoginReason {
             LoginReason::ExpiredNoRefresh => {
                 "the access token expired and there is no refresh token"
             }
-            LoginReason::RefreshRejected => {
-                "the authorization server rejected the refresh token"
-            }
+            LoginReason::RefreshRejected => "the authorization server rejected the refresh token",
             LoginReason::ClientRejected => "the authorization server rejected the client",
             LoginReason::UrlChanged => "the server url changed since the last login",
-            LoginReason::IssuerChanged => {
-                "the authorization server changed since the last login"
-            }
-            LoginReason::RejectedAfterRefresh => {
-                "the server rejected a freshly refreshed token"
-            }
+            LoginReason::IssuerChanged => "the authorization server changed since the last login",
+            LoginReason::RejectedAfterRefresh => "the server rejected a freshly refreshed token",
         }
     }
 }

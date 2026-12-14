@@ -53,7 +53,11 @@ async fn raw(
     tokio::task::spawn_blocking(move || {
         let mut c = Command::new(BIN);
         c.args(&args)
-            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if switch {
@@ -123,7 +127,12 @@ fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777
 }
 
-const BANNED: [&str; 4] = ["fake-access-", "fake-refresh-", "fake-secret-", "fake-code-"];
+const BANNED: [&str; 4] = [
+    "fake-access-",
+    "fake-refresh-",
+    "fake-secret-",
+    "fake-code-",
+];
 
 struct Fx {
     d: TmpDir,
@@ -160,7 +169,8 @@ impl Fx {
         };
         fx.set_prm_for_mcp_path();
         // unauthenticated (and any) requests get 401 with the challenge
-        fx.web.set_token_check(Some(std::sync::Arc::new(|_: &str| false)));
+        fx.web
+            .set_token_check(Some(std::sync::Arc::new(|_: &str| false)));
         fx
     }
 
@@ -329,7 +339,15 @@ async fn t_c1_happy_path_with_server_add() {
     // server add writes servers.json (0600) and prints no secrets
     let web_url = fx.web.url();
     let o = fx
-        .cli(&["server", "add", "srv", "--url", web_url.as_str(), "--auth", "oauth"])
+        .cli(&[
+            "server",
+            "add",
+            "srv",
+            "--url",
+            web_url.as_str(),
+            "--auth",
+            "oauth",
+        ])
         .await;
     o.ok();
     assert!(o.out.contains("added server srv"), "{}", o.out);
@@ -337,7 +355,10 @@ async fn t_c1_happy_path_with_server_add() {
     let cfg: Value = serde_json::from_str(&std::fs::read_to_string(&fx.cfg).unwrap()).unwrap();
     assert_eq!(cfg["servers"]["srv"]["auth"], "oauth");
     assert_eq!(cfg["servers"]["srv"]["transport"], "http");
-    assert!(cfg["servers"]["srv"].get("allow").is_none(), "no allow key: every tool is allowed");
+    assert!(
+        cfg["servers"]["srv"].get("allow").is_none(),
+        "no allow key: every tool is allowed"
+    );
 
     // login
     let o = fx.login_out().await;
@@ -358,7 +379,10 @@ async fn t_c1_happy_path_with_server_add() {
     assert!(!q["code_challenge"].is_empty());
     assert!(!q["state"].is_empty());
     assert_eq!(q["resource"], fx.resource(), "the PRM resource, verbatim");
-    assert!(url.contains(&format!("resource={}", pct(&fx.resource()))), "{url}");
+    assert!(
+        url.contains(&format!("resource={}", pct(&fx.resource()))),
+        "{url}"
+    );
     assert_eq!(q["redirect_uri"], "http://localhost:47613/callback");
     assert!(!q.contains_key("scope"), "no scope is known: none is sent");
     assert!(o.out.contains("auth complete"), "{}", o.out);
@@ -370,21 +394,33 @@ async fn t_c1_happy_path_with_server_add() {
     assert_eq!(mode(&fx.dir()), 0o700);
     assert_eq!(mode(&store::root_dir(&fx.state)), 0o700);
     assert_eq!(p["origin"], "cli");
-    assert_eq!(p["expires_at"].as_i64().unwrap() - p["created_at"].as_i64().unwrap(), 600);
+    assert_eq!(
+        p["expires_at"].as_i64().unwrap() - p["created_at"].as_i64().unwrap(),
+        600
+    );
     let verifier = p["verifier"].as_str().unwrap().to_string();
     let state = p["state"].as_str().unwrap().to_string();
     assert_eq!(verifier.len(), 43);
     assert_eq!(state, q["state"]);
     assert_ne!(verifier, state);
-    assert!(!fx.has("client.json"), "a registration is pinned only by a completed login");
+    assert!(
+        !fx.has("client.json"),
+        "a registration is pinned only by a completed login"
+    );
     assert!(!fx.has("tokens.json"));
 
     // DCR body
     let reg = fx.fake.register_bodies.lock().unwrap()[0].clone();
-    assert_eq!(reg["redirect_uris"], json!(["http://localhost:47613/callback"]));
+    assert_eq!(
+        reg["redirect_uris"],
+        json!(["http://localhost:47613/callback"])
+    );
     assert_eq!(reg["client_name"], "mcp-lazy-gateway");
     assert_eq!(reg["token_endpoint_auth_method"], "client_secret_post");
-    assert!(reg["grant_types"].as_array().unwrap().contains(&json!("refresh_token")));
+    assert!(reg["grant_types"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("refresh_token")));
     assert_eq!(reg["response_types"], json!(["code"]));
 
     // approve and complete
@@ -398,8 +434,14 @@ async fn t_c1_happy_path_with_server_add() {
     assert_eq!(mode(&fx.dir().join("client.json")), 0o600);
     assert!(!fx.has("pending.json"), "the pending login is used up");
     let t = fx.file("tokens.json").unwrap();
-    assert!(t["access_token"].as_str().unwrap().starts_with("fake-access-"));
-    assert!(t["refresh_token"].as_str().unwrap().starts_with("fake-refresh-"));
+    assert!(t["access_token"]
+        .as_str()
+        .unwrap()
+        .starts_with("fake-access-"));
+    assert!(t["refresh_token"]
+        .as_str()
+        .unwrap()
+        .starts_with("fake-refresh-"));
     assert_eq!(fx.fake.grant_count("authorization_code"), 1);
     let form = fx.fake.token_forms.lock().unwrap()[0].clone();
     assert_eq!(form["code_verifier"], verifier);
@@ -413,15 +455,23 @@ async fn t_c1_happy_path_with_server_add() {
     // status shows the state, without tokens
     let o = fx.cli(&["auth", "status"]).await;
     o.ok();
-    assert!(o.out.contains("srv") && o.out.contains("logged in"), "{}", o.out);
+    assert!(
+        o.out.contains("srv") && o.out.contains("logged in"),
+        "{}",
+        o.out
+    );
 
     // nothing sensitive anywhere
     fx.assert_outputs_clean(&[code.as_str(), verifier.as_str()]);
     let a = fx.audit_text();
-    assert!(a.contains("\"kind\":\"login-start\"") && a.contains("\"kind\":\"login-complete\""), "{a}");
+    assert!(
+        a.contains("\"kind\":\"login-start\"") && a.contains("\"kind\":\"login-complete\""),
+        "{a}"
+    );
     assert!(a.contains("\"kind\":\"server-add\""), "{a}");
     assert!(!a.contains(&state), "the state is not audited");
-    fx.assert_audits_clean(&[code.as_str(), verifier.as_str()]).await;
+    fx.assert_audits_clean(&[code.as_str(), verifier.as_str()])
+        .await;
 }
 
 // ----- T-C2 discovery without a challenge header ------------------------------------------
@@ -439,7 +489,9 @@ async fn t_c2_prm_from_the_path_inserted_well_known() {
 async fn t_c2_prm_from_the_root_well_known_when_the_url_has_no_path() {
     let fx = Fx::new().await;
     let root = format!("http://{}", fx.web.addr);
-    fx.write_config(json!({"servers": {"srv": {"transport": "http", "url": root, "auth": "oauth"}}}));
+    fx.write_config(
+        json!({"servers": {"srv": {"transport": "http", "url": root, "auth": "oauth"}}}),
+    );
     fx.web.clear_prm();
     fx.web.set_prm(
         PRM_ROOT,
@@ -467,7 +519,11 @@ async fn t_c2_prm_resource_with_or_without_a_trailing_slash_is_the_same_resource
             json!({"resource": resource, "authorization_servers": [fx.fake.issuer()]}),
         );
         let url = fx.login().await;
-        assert_eq!(query(&url)["resource"], resource, "the string is sent verbatim");
+        assert_eq!(
+            query(&url)["resource"],
+            resource,
+            "the string is sent verbatim"
+        );
     }
 }
 
@@ -481,7 +537,11 @@ async fn t_c3_no_oauth_discovery_is_an_error_and_leaves_no_files() {
     let o = fx.login_out().await;
     o.fails();
     assert!(o.err.contains("no OAuth discovery"), "{}", o.err);
-    assert!(o.err.contains(PRM_PATH) && o.err.contains(PRM_ROOT), "tried URLs are named: {}", o.err);
+    assert!(
+        o.err.contains(PRM_PATH) && o.err.contains(PRM_ROOT),
+        "tried URLs are named: {}",
+        o.err
+    );
     assert!(o.err.contains("direct connection"), "{}", o.err);
     for f in ["client.json", "pending.json", "tokens.json"] {
         assert!(!fx.has(f), "{f}");
@@ -494,7 +554,11 @@ async fn t_c4_a_server_that_does_not_ask_for_authorization_is_an_error() {
     fx.web.set_token_check(None);
     let o = fx.login_out().await;
     o.fails();
-    assert!(o.err.contains("without asking for authorization"), "{}", o.err);
+    assert!(
+        o.err.contains("without asking for authorization"),
+        "{}",
+        o.err
+    );
     assert!(!fx.has("pending.json"));
 }
 
@@ -505,14 +569,20 @@ async fn t_c5_openid_configuration_is_used_when_rfc8414_is_absent() {
     let fx = Fx::new().await;
     fx.fake.serve_8414.store(false, Ordering::SeqCst);
     fx.full_login().await;
-    assert_eq!(fx.file("client.json").unwrap()["metadata_source"], "openid-configuration");
+    assert_eq!(
+        fx.file("client.json").unwrap()["metadata_source"],
+        "openid-configuration"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c5_rfc8414_is_the_source_when_both_exist() {
     let fx = Fx::new().await;
     fx.full_login().await;
-    assert_eq!(fx.file("client.json").unwrap()["metadata_source"], "oauth-authorization-server");
+    assert_eq!(
+        fx.file("client.json").unwrap()["metadata_source"],
+        "oauth-authorization-server"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -522,7 +592,11 @@ async fn t_c5_no_metadata_at_all_is_an_error() {
     fx.fake.serve_oidc.store(false, Ordering::SeqCst);
     let o = fx.login_out().await;
     o.fails();
-    assert!(o.err.contains("no authorization server metadata"), "{}", o.err);
+    assert!(
+        o.err.contains("no authorization server metadata"),
+        "{}",
+        o.err
+    );
     assert!(!fx.has("pending.json"));
 }
 
@@ -548,7 +622,12 @@ async fn t_c6_a_different_resource_is_refused_naming_both() {
 async fn t_c6_a_prefix_or_a_sibling_path_is_not_the_same_resource() {
     let fx = Fx::new().await;
     let addr = fx.web.addr;
-    for bad in [format!("http://{addr}/"), format!("http://{addr}"), format!("http://{addr}/mcp2"), format!("http://{addr}/mcp/x")] {
+    for bad in [
+        format!("http://{addr}/"),
+        format!("http://{addr}"),
+        format!("http://{addr}/mcp2"),
+        format!("http://{addr}/mcp/x"),
+    ] {
         fx.web.set_prm(
             PRM_PATH,
             json!({"resource": bad, "authorization_servers": [fx.fake.issuer()]}),
@@ -562,11 +641,17 @@ async fn t_c6_a_prefix_or_a_sibling_path_is_not_the_same_resource() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c6_a_missing_resource_or_authorization_servers_is_refused() {
     let fx = Fx::new().await;
-    fx.web.set_prm(PRM_PATH, json!({"authorization_servers": [fx.fake.issuer()]}));
+    fx.web.set_prm(
+        PRM_PATH,
+        json!({"authorization_servers": [fx.fake.issuer()]}),
+    );
     fx.login_out().await.fails();
     fx.web.set_prm(PRM_PATH, json!({"resource": fx.resource()}));
     fx.login_out().await.fails();
-    fx.web.set_prm(PRM_PATH, json!({"resource": fx.resource(), "authorization_servers": []}));
+    fx.web.set_prm(
+        PRM_PATH,
+        json!({"resource": fx.resource(), "authorization_servers": []}),
+    );
     fx.login_out().await.fails();
     assert!(!fx.has("pending.json"));
 }
@@ -576,7 +661,8 @@ async fn t_c6_a_missing_resource_or_authorization_servers_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c7_as_metadata_issuer_must_match_the_prm_entry() {
     let fx = Fx::new().await;
-    fx.fake.patch_metadata(json!({"issuer": "http://127.0.0.1:1/"}));
+    fx.fake
+        .patch_metadata(json!({"issuer": "http://127.0.0.1:1/"}));
     let o = fx.login_out().await;
     o.fails();
     assert!(o.err.contains("issuer mismatch"), "{}", o.err);
@@ -606,7 +692,8 @@ async fn t_c8_missing_or_plain_only_pkce_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c8_s256_among_other_methods_is_fine() {
     let fx = Fx::new().await;
-    fx.fake.patch_metadata(json!({"code_challenge_methods_supported": ["plain", "S256"]}));
+    fx.fake
+        .patch_metadata(json!({"code_challenge_methods_supported": ["plain", "S256"]}));
     let url = fx.login().await;
     assert_eq!(query(&url)["code_challenge_method"], "S256");
 }
@@ -615,9 +702,14 @@ async fn t_c8_s256_among_other_methods_is_fine() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c9_an_http_endpoint_to_a_dns_name_is_refused_even_with_the_test_switch() {
-    for key in ["token_endpoint", "authorization_endpoint", "registration_endpoint"] {
+    for key in [
+        "token_endpoint",
+        "authorization_endpoint",
+        "registration_endpoint",
+    ] {
         let fx = Fx::new().await;
-        fx.fake.patch_metadata(json!({ key: "http://example.com/x" }));
+        fx.fake
+            .patch_metadata(json!({ key: "http://example.com/x" }));
         let o = fx.login_out().await;
         o.fails();
         assert!(o.err.contains("https"), "{key}: {}", o.err);
@@ -629,7 +721,8 @@ async fn t_c9_an_http_endpoint_to_a_dns_name_is_refused_even_with_the_test_switc
 async fn t_c9_a_localhost_dns_name_is_refused_even_with_the_test_switch() {
     let fx = Fx::new().await;
     let port = fx.fake.addr().port();
-    fx.fake.patch_metadata(json!({"token_endpoint": format!("http://localhost:{port}/token")}));
+    fx.fake
+        .patch_metadata(json!({"token_endpoint": format!("http://localhost:{port}/token")}));
     fx.login_out().await.fails();
     assert!(!fx.has("pending.json"));
 }
@@ -639,7 +732,9 @@ async fn t_c9_a_localhost_dns_name_is_refused_even_with_the_test_switch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c10a_none_is_requested_when_the_server_lists_it() {
     let fx = Fx::new().await;
-    fx.fake.patch_metadata(json!({"token_endpoint_auth_methods_supported": ["none", "client_secret_post"]}));
+    fx.fake.patch_metadata(
+        json!({"token_endpoint_auth_methods_supported": ["none", "client_secret_post"]}),
+    );
     fx.full_login().await;
     let reg = fx.fake.register_bodies.lock().unwrap()[0].clone();
     assert_eq!(reg["token_endpoint_auth_method"], "none");
@@ -647,13 +742,17 @@ async fn t_c10a_none_is_requested_when_the_server_lists_it() {
     assert!(form.contains_key("client_id"));
     assert!(!form.contains_key("client_secret"));
     assert_eq!(fx.fake.token_auth_headers.lock().unwrap()[0], "");
-    assert_eq!(fx.file("client.json").unwrap()["token_endpoint_auth_method"], "none");
+    assert_eq!(
+        fx.file("client.json").unwrap()["token_endpoint_auth_method"],
+        "none"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c10a_none_is_requested_when_the_server_lists_no_methods() {
     let fx = Fx::new().await;
-    fx.fake.patch_metadata(json!({"token_endpoint_auth_methods_supported": null}));
+    fx.fake
+        .patch_metadata(json!({"token_endpoint_auth_methods_supported": null}));
     fx.full_login().await;
     let reg = fx.fake.register_bodies.lock().unwrap()[0].clone();
     assert_eq!(reg["token_endpoint_auth_method"], "none");
@@ -683,15 +782,22 @@ async fn t_c10b_client_secret_post_is_used_and_the_secret_stays_out_of_the_outpu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c10c_client_secret_basic_sends_a_correct_authorization_header() {
     let fx = Fx::new().await;
-    fx.fake.patch_metadata(json!({"token_endpoint_auth_methods_supported": ["client_secret_basic"]}));
+    fx.fake
+        .patch_metadata(json!({"token_endpoint_auth_methods_supported": ["client_secret_basic"]}));
     fx.full_login().await;
     let reg = fx.fake.register_bodies.lock().unwrap()[0].clone();
     assert_eq!(reg["token_endpoint_auth_method"], "client_secret_basic");
     let c = fx.file("client.json").unwrap();
-    let want = basic_header(c["client_id"].as_str().unwrap(), c["client_secret"].as_str().unwrap());
+    let want = basic_header(
+        c["client_id"].as_str().unwrap(),
+        c["client_secret"].as_str().unwrap(),
+    );
     assert_eq!(fx.fake.token_auth_headers.lock().unwrap()[0], want);
     let form = fx.fake.token_forms.lock().unwrap()[0].clone();
-    assert!(!form.contains_key("client_secret"), "the secret is not in the body");
+    assert!(
+        !form.contains_key("client_secret"),
+        "the secret is not in the body"
+    );
 }
 
 // ----- T-C11 DCR and localhost -------------------------------------------------------------
@@ -699,29 +805,59 @@ async fn t_c10c_client_secret_basic_sends_a_correct_authorization_header() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c11_dcr_rejecting_localhost_is_retried_with_127_0_0_1() {
     let fx = Fx::new().await;
-    fx.fake.dcr_reject_hosts.lock().unwrap().push("localhost".to_string());
+    fx.fake
+        .dcr_reject_hosts
+        .lock()
+        .unwrap()
+        .push("localhost".to_string());
     let url = fx.login().await;
     assert_eq!(fx.fake.registrations(), 2);
     let bodies = fx.fake.register_bodies.lock().unwrap().clone();
-    assert_eq!(bodies[0]["redirect_uris"], json!(["http://localhost:47613/callback"]));
-    assert_eq!(bodies[1]["redirect_uris"], json!(["http://127.0.0.1:47613/callback"]));
-    assert_eq!(query(&url)["redirect_uri"], "http://127.0.0.1:47613/callback");
-    assert_eq!(fx.pending()["redirect_uri"], "http://127.0.0.1:47613/callback");
+    assert_eq!(
+        bodies[0]["redirect_uris"],
+        json!(["http://localhost:47613/callback"])
+    );
+    assert_eq!(
+        bodies[1]["redirect_uris"],
+        json!(["http://127.0.0.1:47613/callback"])
+    );
+    assert_eq!(
+        query(&url)["redirect_uri"],
+        "http://127.0.0.1:47613/callback"
+    );
+    assert_eq!(
+        fx.pending()["redirect_uri"],
+        "http://127.0.0.1:47613/callback"
+    );
     let redirect = fx.fake.approve(&url);
-    assert!(redirect.starts_with("http://127.0.0.1:47613/callback?"), "{redirect}");
+    assert!(
+        redirect.starts_with("http://127.0.0.1:47613/callback?"),
+        "{redirect}"
+    );
     fx.complete(&redirect).await.ok();
     assert!(fx.has("tokens.json"));
-    assert_eq!(fx.file("client.json").unwrap()["redirect_uri"], "http://127.0.0.1:47613/callback");
+    assert_eq!(
+        fx.file("client.json").unwrap()["redirect_uri"],
+        "http://127.0.0.1:47613/callback"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c11_a_configured_redirect_uri_is_never_replaced() {
     let fx = Fx::new().await;
     fx.write_config(json!({"servers": {"srv": fx.srv_entry(json!({"redirect_uri": "http://localhost:47613/callback"}))}}));
-    fx.fake.dcr_reject_hosts.lock().unwrap().push("localhost".to_string());
+    fx.fake
+        .dcr_reject_hosts
+        .lock()
+        .unwrap()
+        .push("localhost".to_string());
     let o = fx.login_out().await;
     o.fails();
-    assert_eq!(fx.fake.registrations(), 1, "no fallback when redirect_uri is configured");
+    assert_eq!(
+        fx.fake.registrations(),
+        1,
+        "no fallback when redirect_uri is configured"
+    );
     assert!(!fx.has("pending.json"));
 }
 
@@ -731,7 +867,10 @@ async fn t_c11_a_configured_redirect_uri_is_used() {
     fx.write_config(json!({"servers": {"srv": fx.srv_entry(json!({"redirect_uri": "http://127.0.0.1:50123/cb"}))}}));
     let url = fx.login().await;
     assert_eq!(query(&url)["redirect_uri"], "http://127.0.0.1:50123/cb");
-    assert_eq!(fx.fake.register_bodies.lock().unwrap()[0]["redirect_uris"], json!(["http://127.0.0.1:50123/cb"]));
+    assert_eq!(
+        fx.fake.register_bodies.lock().unwrap()[0]["redirect_uris"],
+        json!(["http://127.0.0.1:50123/cb"])
+    );
     let redirect = fx.fake.approve(&url);
     fx.complete(&redirect).await.ok();
 }
@@ -741,7 +880,8 @@ async fn t_c11_a_configured_redirect_uri_is_used() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c12_no_registration_endpoint_and_no_client_id_names_the_option() {
     let fx = Fx::new().await;
-    fx.fake.patch_metadata(json!({"registration_endpoint": null}));
+    fx.fake
+        .patch_metadata(json!({"registration_endpoint": null}));
     let o = fx.login_out().await;
     o.fails();
     assert!(o.err.contains("oauth.client_id"), "{}", o.err);
@@ -753,9 +893,15 @@ async fn t_c12_no_registration_endpoint_and_no_client_id_names_the_option() {
 async fn t_c12_a_static_client_id_needs_no_registration() {
     let fx = Fx::new().await;
     fx.fake.add_static_client("static-client");
-    fx.write_config(json!({"servers": {"srv": fx.srv_entry(json!({"client_id": "static-client"}))}}));
+    fx.write_config(
+        json!({"servers": {"srv": fx.srv_entry(json!({"client_id": "static-client"}))}}),
+    );
     let url = fx.login().await;
-    assert_eq!(fx.fake.registrations(), 0, "no DCR for a static client, even with an endpoint");
+    assert_eq!(
+        fx.fake.registrations(),
+        0,
+        "no DCR for a static client, even with an endpoint"
+    );
     assert_eq!(query(&url)["client_id"], "static-client");
     let redirect = fx.fake.approve(&url);
     fx.complete(&redirect).await.ok();
@@ -772,8 +918,11 @@ async fn t_c12_a_static_client_id_needs_no_registration() {
 async fn t_c12_a_static_client_works_without_a_registration_endpoint() {
     let fx = Fx::new().await;
     fx.fake.add_static_client("static-client");
-    fx.fake.patch_metadata(json!({"registration_endpoint": null}));
-    fx.write_config(json!({"servers": {"srv": fx.srv_entry(json!({"client_id": "static-client"}))}}));
+    fx.fake
+        .patch_metadata(json!({"registration_endpoint": null}));
+    fx.write_config(
+        json!({"servers": {"srv": fx.srv_entry(json!({"client_id": "static-client"}))}}),
+    );
     fx.full_login().await;
     assert!(fx.has("tokens.json"));
 }
@@ -795,7 +944,9 @@ async fn t_c_scopes_come_from_config_then_challenge_then_prm() {
     )));
     assert_eq!(query(&fx.login().await)["scope"], "c1");
     // 3. the config wins over both
-    fx.write_config(json!({"servers": {"srv": fx.srv_entry(json!({"scopes": ["x:read", "x:write"]}))}}));
+    fx.write_config(
+        json!({"servers": {"srv": fx.srv_entry(json!({"scopes": ["x:read", "x:write"]}))}}),
+    );
     assert_eq!(query(&fx.login().await)["scope"], "x:read x:write");
 }
 
@@ -828,7 +979,11 @@ async fn t_c13_repeated_parameters_are_refused() {
     *fx.fake.iss_mode.lock().unwrap() = IssMode::Correct;
     let url = fx.login().await;
     let redirect = fx.fake.approve(&url);
-    for extra in ["code=fake-code-evil", "state=other", "iss=http://evil.example.com/"] {
+    for extra in [
+        "code=fake-code-evil",
+        "state=other",
+        "iss=http://evil.example.com/",
+    ] {
         let o = fx.complete(&format!("{redirect}&{extra}")).await;
         o.fails();
         assert_eq!(fx.token_requests(), 0, "{extra}");
@@ -843,7 +998,11 @@ async fn t_c13_junk_is_refused_without_being_echoed() {
     let junk = "this-is-not-a-url canary-junk-3"; // gitleaks:allow
     let o = fx.complete(junk).await;
     o.fails();
-    assert!(!o.err.contains("canary-junk-3") && !o.out.contains("canary-junk-3"), "{}", o.err);
+    assert!(
+        !o.err.contains("canary-junk-3") && !o.out.contains("canary-junk-3"),
+        "{}",
+        o.err
+    );
     assert!(fx.has("pending.json"));
 }
 
@@ -862,7 +1021,11 @@ async fn t_c14_an_expired_pending_login_is_refused_and_removed() {
     assert!(o.err.contains("expired"), "{}", o.err);
     assert!(!fx.has("pending.json"), "the pending login is gone");
     assert_eq!(fx.token_requests(), 0);
-    assert!(fx.audit_text().contains("\"reason\":\"expired\""), "{}", fx.audit_text());
+    assert!(
+        fx.audit_text().contains("\"reason\":\"expired\""),
+        "{}",
+        fx.audit_text()
+    );
     // and the same redirect cannot be used again
     fx.complete(&redirect).await.fails();
     assert_eq!(fx.token_requests(), 0);
@@ -896,7 +1059,11 @@ async fn t_c16_a_wrong_iss_is_refused_before_any_token_request() {
     assert_eq!(fx.token_requests(), 0);
     assert!(!fx.has("pending.json"), "the pending login is consumed");
     assert!(!fx.has("tokens.json"));
-    assert!(fx.audit_text().contains("\"reason\":\"iss-mismatch\""), "{}", fx.audit_text());
+    assert!(
+        fx.audit_text().contains("\"reason\":\"iss-mismatch\""),
+        "{}",
+        fx.audit_text()
+    );
     fx.complete(&redirect).await.fails();
     assert_eq!(fx.token_requests(), 0);
 }
@@ -904,7 +1071,8 @@ async fn t_c16_a_wrong_iss_is_refused_before_any_token_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c17_iss_is_required_when_the_server_advertises_it() {
     let fx = Fx::new().await;
-    fx.fake.patch_metadata(json!({"authorization_response_iss_parameter_supported": true}));
+    fx.fake
+        .patch_metadata(json!({"authorization_response_iss_parameter_supported": true}));
     *fx.fake.iss_mode.lock().unwrap() = IssMode::Omit;
     let url = fx.login().await;
     let redirect = fx.fake.approve(&url);
@@ -913,13 +1081,18 @@ async fn t_c17_iss_is_required_when_the_server_advertises_it() {
     assert!(o.err.contains("iss"), "{}", o.err);
     assert_eq!(fx.token_requests(), 0);
     assert!(!fx.has("pending.json"));
-    assert!(fx.audit_text().contains("\"reason\":\"iss-missing\""), "{}", fx.audit_text());
+    assert!(
+        fx.audit_text().contains("\"reason\":\"iss-missing\""),
+        "{}",
+        fx.audit_text()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c17_a_correct_iss_is_accepted_when_advertised() {
     let fx = Fx::new().await;
-    fx.fake.patch_metadata(json!({"authorization_response_iss_parameter_supported": true}));
+    fx.fake
+        .patch_metadata(json!({"authorization_response_iss_parameter_supported": true}));
     *fx.fake.iss_mode.lock().unwrap() = IssMode::Correct;
     fx.full_login().await;
     assert!(fx.has("tokens.json"));
@@ -928,7 +1101,8 @@ async fn t_c17_a_correct_iss_is_accepted_when_advertised() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c17_a_wrong_iss_is_refused_when_advertised_too() {
     let fx = Fx::new().await;
-    fx.fake.patch_metadata(json!({"authorization_response_iss_parameter_supported": true}));
+    fx.fake
+        .patch_metadata(json!({"authorization_response_iss_parameter_supported": true}));
     *fx.fake.iss_mode.lock().unwrap() = IssMode::Wrong;
     let url = fx.login().await;
     fx.complete(&fx.fake.approve(&url)).await.fails();
@@ -955,10 +1129,22 @@ async fn t_c19_a_denied_login_reports_the_error_with_a_capped_description() {
     let o = fx.complete(&redirect).await;
     o.fails();
     assert!(o.err.contains("access_denied"), "{}", o.err);
-    assert!(o.err.contains(&"d".repeat(100)), "the description is shown: {}", o.err);
-    assert!(!o.err.contains(&"d".repeat(250)), "the description is capped at 200: {}", o.err);
+    assert!(
+        o.err.contains(&"d".repeat(100)),
+        "the description is shown: {}",
+        o.err
+    );
+    assert!(
+        !o.err.contains(&"d".repeat(250)),
+        "the description is capped at 200: {}",
+        o.err
+    );
     assert_eq!(fx.token_requests(), 0);
-    assert!(fx.audit_text().contains("\"reason\":\"as-error\""), "{}", fx.audit_text());
+    assert!(
+        fx.audit_text().contains("\"reason\":\"as-error\""),
+        "{}",
+        fx.audit_text()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -980,7 +1166,11 @@ async fn t_c20_a_token_error_is_truncated_and_never_echoes_the_code() {
     assert!(o.err.chars().count() < 600, "{}", o.err.chars().count());
     fx.assert_outputs_clean(&[code.as_str()]);
     fx.assert_audits_clean(&[code.as_str()]).await;
-    assert!(fx.audit_text().contains("\"reason\":\"token-error\""), "{}", fx.audit_text());
+    assert!(
+        fx.audit_text().contains("\"reason\":\"token-error\""),
+        "{}",
+        fx.audit_text()
+    );
     assert!(!fx.has("tokens.json"));
 }
 
@@ -997,7 +1187,12 @@ async fn t_c20_a_bad_token_response_is_refused_without_leaking_it() {
     o.fails();
     assert!(!fx.has("tokens.json"));
     fx.assert_outputs_clean(&[]);
-    assert!(fx.audit_text().contains("\"reason\":\"bad-token-response\""), "{}", fx.audit_text());
+    assert!(
+        fx.audit_text()
+            .contains("\"reason\":\"bad-token-response\""),
+        "{}",
+        fx.audit_text()
+    );
 }
 
 // ----- T-C21 redirect address --------------------------------------------------------------
@@ -1018,7 +1213,10 @@ async fn t_c21_a_pasted_url_must_be_the_redirect_address() {
         o.fails();
         assert!(o.err.contains("redirect address"), "{what}: {}", o.err);
         assert_eq!(fx.token_requests(), 0, "{what}");
-        assert!(fx.audit_text().contains("\"reason\":\"redirect-mismatch\""), "{what}");
+        assert!(
+            fx.audit_text().contains("\"reason\":\"redirect-mismatch\""),
+            "{what}"
+        );
         // the login request was matched by its state, so it is used up
         assert!(!fx.has("pending.json"), "{what}");
     }
@@ -1031,7 +1229,13 @@ async fn t_c22_complete_reads_the_address_from_stdin() {
     let fx = Fx::new().await;
     let url = fx.login().await;
     let redirect = fx.fake.approve(&url);
-    let o = fx.run(&["auth", "complete", "-"], Some(&format!("{redirect}\n")), true).await;
+    let o = fx
+        .run(
+            &["auth", "complete", "-"],
+            Some(&format!("{redirect}\n")),
+            true,
+        )
+        .await;
     o.ok();
     assert!(o.out.contains("logged in to srv"), "{}", o.out);
     assert!(fx.has("tokens.json"));
@@ -1045,14 +1249,26 @@ async fn t_c23_a_second_login_replaces_the_first() {
     let fx = Fx::new().await;
     let o1 = fx.login_out().await;
     o1.ok();
-    assert!(!o1.out.contains("replaces an earlier pending login"), "{}", o1.out);
+    assert!(
+        !o1.out.contains("replaces an earlier pending login"),
+        "{}",
+        o1.out
+    );
     let url1 = auth_url_of(&o1.out);
     let o2 = fx.login_out().await;
     o2.ok();
-    assert!(o2.out.contains("replaces an earlier pending login"), "{}", o2.out);
+    assert!(
+        o2.out.contains("replaces an earlier pending login"),
+        "{}",
+        o2.out
+    );
     let url2 = auth_url_of(&o2.out);
     assert_ne!(query(&url1)["state"], query(&url2)["state"]);
-    assert_eq!(fx.fake.registrations(), 1, "repeated logins do not register again");
+    assert_eq!(
+        fx.fake.registrations(),
+        1,
+        "repeated logins do not register again"
+    );
     // the first URL's state no longer works
     let r1 = fx.fake.approve(&url1);
     let o = fx.complete(&r1).await;
@@ -1082,11 +1298,18 @@ async fn t_c24_logout_deletes_tokens_and_pending_and_keeps_the_client() {
     fx.full_login().await;
     let o = fx.cli(&["auth", "logout", "srv", "--forget-client"]).await;
     o.ok();
-    assert!(o.out.contains("client registration and issuer pin deleted"), "{}", o.out);
+    assert!(
+        o.out.contains("client registration and issuer pin deleted"),
+        "{}",
+        o.out
+    );
     assert!(!fx.has("tokens.json") && !fx.has("pending.json") && !fx.has("client.json"));
     let a = fx.audit_text();
     assert_eq!(a.matches("\"kind\":\"logout\"").count(), 2, "{a}");
-    assert!(a.contains("\"forget_client\":true") && a.contains("\"forget_client\":false"), "{a}");
+    assert!(
+        a.contains("\"forget_client\":true") && a.contains("\"forget_client\":false"),
+        "{a}"
+    );
     fx.assert_outputs_clean(&[]);
     fx.assert_audits_clean(&[]).await;
 }
@@ -1103,20 +1326,40 @@ async fn t_c25_status_lines_for_every_state() {
     // login required
     let o = fx.cli(&["auth", "status"]).await;
     o.ok();
-    assert!(o.out.contains("state dir:") && o.out.contains(&fx.state.display().to_string()), "{}", o.out);
-    assert!(o.out.contains("srv") && o.out.contains("login required"), "{}", o.out);
-    assert!(!o.out.contains("plain"), "only oauth servers are listed: {}", o.out);
+    assert!(
+        o.out.contains("state dir:") && o.out.contains(&fx.state.display().to_string()),
+        "{}",
+        o.out
+    );
+    assert!(
+        o.out.contains("srv") && o.out.contains("login required"),
+        "{}",
+        o.out
+    );
+    assert!(
+        !o.out.contains("plain"),
+        "only oauth servers are listed: {}",
+        o.out
+    );
     // pending
     fx.login().await;
     let o = fx.cli(&["auth", "status", "srv"]).await;
     o.ok();
     assert!(o.out.contains("login pending"), "{}", o.out);
-    assert!(o.out.contains(&fx.fake.host_port()), "the auth host is shown: {}", o.out);
+    assert!(
+        o.out.contains(&fx.fake.host_port()),
+        "the auth host is shown: {}",
+        o.out
+    );
     // logged in
     fx.full_login().await;
     let o = fx.cli(&["auth", "status", "srv"]).await;
     o.ok();
-    assert!(o.out.contains("logged in") && o.out.contains("refresh token: yes"), "{}", o.out);
+    assert!(
+        o.out.contains("logged in") && o.out.contains("refresh token: yes"),
+        "{}",
+        o.out
+    );
     assert!(o.out.contains("expires in"), "{}", o.out);
     // expired, with a refresh token
     let mut t = fx.file("tokens.json").unwrap();
@@ -1139,10 +1382,25 @@ async fn t_c25_status_writes_no_audit_and_needs_no_network() {
     let fx = Fx::new().await;
     fx.full_login().await;
     let before = fx.audit_files().len();
-    let reqs = (fx.fake.registrations(), fx.token_requests(), fx.web.auth_seen().len());
+    let reqs = (
+        fx.fake.registrations(),
+        fx.token_requests(),
+        fx.web.auth_seen().len(),
+    );
     fx.cli(&["auth", "status"]).await.ok();
-    assert_eq!(fx.audit_files().len(), before, "status writes no audit file");
-    assert_eq!((fx.fake.registrations(), fx.token_requests(), fx.web.auth_seen().len()), reqs);
+    assert_eq!(
+        fx.audit_files().len(),
+        before,
+        "status writes no audit file"
+    );
+    assert_eq!(
+        (
+            fx.fake.registrations(),
+            fx.token_requests(),
+            fx.web.auth_seen().len()
+        ),
+        reqs
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1220,15 +1478,36 @@ impl Sx {
 fn t_c26_server_add_writes_every_option_and_audits() {
     let sx = Sx::new();
     let o = sx.run(&[
-        "server", "add", "miro", "--url", "https://mcp.miro.com", "--auth", "oauth",
-        "--scope", "boards:read", "--scope", "boards:write", "--client-id", "static-1",
-        "--description", "Miro boards", "--prod",
+        "server",
+        "add",
+        "miro",
+        "--url",
+        "https://mcp.miro.com",
+        "--auth",
+        "oauth",
+        "--scope",
+        "boards:read",
+        "--scope",
+        "boards:write",
+        "--client-id",
+        "static-1",
+        "--description",
+        "Miro boards",
+        "--prod",
     ]);
     o.ok();
     assert!(o.out.contains("added server miro"), "{}", o.out);
     assert!(o.out.contains("mcp.miro.com"), "{}", o.out);
-    assert!(o.out.contains("auth login miro"), "next step is named: {}", o.out);
-    assert_eq!(mode(&sx.cfg), 0o600, "a missing servers.json is created 0600");
+    assert!(
+        o.out.contains("auth login miro"),
+        "next step is named: {}",
+        o.out
+    );
+    assert_eq!(
+        mode(&sx.cfg),
+        0o600,
+        "a missing servers.json is created 0600"
+    );
     let e = sx.json()["servers"]["miro"].clone();
     assert_eq!(e["transport"], "http");
     assert_eq!(e["url"], "https://mcp.miro.com");
@@ -1242,14 +1521,20 @@ fn t_c26_server_add_writes_every_option_and_audits() {
     }
     let a = sx.audit_text();
     assert!(a.contains("\"kind\":\"server-add\""), "{a}");
-    assert!(a.contains("\"server\":\"miro\"") && a.contains("mcp.miro.com"), "{a}");
+    assert!(
+        a.contains("\"server\":\"miro\"") && a.contains("mcp.miro.com"),
+        "{a}"
+    );
     let f = std::fs::read_dir(&sx.state)
         .unwrap()
         .flatten()
         .find(|e| e.file_name().to_string_lossy().starts_with("audit-"))
         .unwrap()
         .path();
-    let v = Command::new(BIN).args(["audit-verify", &f.display().to_string()]).output().unwrap();
+    let v = Command::new(BIN)
+        .args(["audit-verify", &f.display().to_string()])
+        .output()
+        .unwrap();
     assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
     let _ = &sx.d;
 }
@@ -1267,48 +1552,118 @@ fn t_c26_server_add_keeps_the_rest_of_the_file() {
         .unwrap(),
     );
     let before = sx.json();
-    sx.run(&["server", "add", "b", "--url", "https://mcp.example.com/mcp"]).ok();
+    sx.run(&["server", "add", "b", "--url", "https://mcp.example.com/mcp"])
+        .ok();
     let after = sx.json();
     assert_eq!(after["servers"]["a"], before["servers"]["a"]);
     assert_eq!(after["common"], before["common"]);
     assert_eq!(after["profiles"], before["profiles"]);
     assert_eq!(after["servers"]["b"]["transport"], "http");
-    assert!(after["servers"]["b"].get("auth").is_none(), "no --auth, no auth key");
+    assert!(
+        after["servers"]["b"].get("auth").is_none(),
+        "no --auth, no auth key"
+    );
     assert_eq!(mode(&sx.cfg), 0o600);
 }
 
 #[test]
 fn t_c26_refusals_leave_the_file_unchanged_and_echo_no_secret() {
     let sx = Sx::new();
-    sx.run(&["server", "add", "one", "--url", "https://mcp.example.com/mcp", "--auth", "oauth"]).ok();
+    sx.run(&[
+        "server",
+        "add",
+        "one",
+        "--url",
+        "https://mcp.example.com/mcp",
+        "--auth",
+        "oauth",
+    ])
+    .ok();
     let before = std::fs::read(&sx.cfg).unwrap();
     let userinfo = format!("https://bob:{USERINFO_CANARY}@mcp.example.com/mcp");
     let query = format!("https://mcp.example.com/mcp?key={QUERY_CANARY}");
     let (userinfo, query) = (userinfo.as_str(), query.as_str());
     let cases: Vec<(Vec<&str>, &str)> = vec![
-        (vec!["server", "add", "one", "--url", "https://other.example.com/mcp"], "exists"),
+        (
+            vec![
+                "server",
+                "add",
+                "one",
+                "--url",
+                "https://other.example.com/mcp",
+            ],
+            "exists",
+        ),
         (vec!["server", "add", "two", "--url", userinfo], "userinfo"),
         (vec!["server", "add", "two", "--url", query], "query"),
-        (vec!["server", "add", "Bad_Name", "--url", "https://mcp.example.com/mcp"], "name"),
-        (vec!["server", "add", "two", "--url", "http://mcp.example.com/mcp", "--auth", "oauth"], "https"),
-        (vec!["server", "add", "two", "--url", "https://mcp.example.com/mcp", "--auth", "oauth", "--scope", "bad scope"], "scope"),
+        (
+            vec![
+                "server",
+                "add",
+                "Bad_Name",
+                "--url",
+                "https://mcp.example.com/mcp",
+            ],
+            "name",
+        ),
+        (
+            vec![
+                "server",
+                "add",
+                "two",
+                "--url",
+                "http://mcp.example.com/mcp",
+                "--auth",
+                "oauth",
+            ],
+            "https",
+        ),
+        (
+            vec![
+                "server",
+                "add",
+                "two",
+                "--url",
+                "https://mcp.example.com/mcp",
+                "--auth",
+                "oauth",
+                "--scope",
+                "bad scope",
+            ],
+            "scope",
+        ),
     ];
     for (args, word) in cases {
         let o = sx.run(&args);
         assert_eq!(o.code, 1, "{args:?}: {}{}", o.out, o.err);
         assert!(o.err.contains(word), "{args:?}: {}", o.err);
         for c in [USERINFO_CANARY, QUERY_CANARY] {
-            assert!(!o.out.contains(c) && !o.err.contains(c), "{args:?}: canary echoed");
+            assert!(
+                !o.out.contains(c) && !o.err.contains(c),
+                "{args:?}: canary echoed"
+            );
         }
         assert_eq!(std::fs::read(&sx.cfg).unwrap(), before, "{args:?}");
     }
-    assert_eq!(sx.audit_text().matches("\"kind\":\"server-add\"").count(), 1, "only the first add is audited");
+    assert_eq!(
+        sx.audit_text().matches("\"kind\":\"server-add\"").count(),
+        1,
+        "only the first add is audited"
+    );
 }
 
 #[test]
 fn t_c26_an_unknown_auth_kind_is_a_usage_error() {
     let sx = Sx::new();
-    let o = sx.run(&["server", "add", "x", "--url", "https://mcp.example.com/mcp", "--auth", "basic"]);
+    let o = sx.run(&[
+        "server",
+        "add",
+        "x",
+        "--url",
+        "https://mcp.example.com/mcp",
+        "--auth",
+        "basic",
+    ]);
     assert_ne!(o.code, 0);
     assert!(!sx.cfg.exists());
 }
@@ -1325,7 +1680,10 @@ fn t_c26_server_add_waits_for_the_config_lock() {
         .open(mcp_lazy_gateway::policycli::lock_path(&sx.cfg))
         .unwrap();
     // SAFETY: the descriptor is valid for the life of `lock_file`.
-    assert_eq!(unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert_eq!(
+        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) },
+        0
+    );
     let mut child = Command::new(BIN)
         .args(sx.args(&["server", "add", "w", "--url", "https://mcp.example.com/mcp"]))
         .stdout(Stdio::piped())
@@ -1333,8 +1691,14 @@ fn t_c26_server_add_waits_for_the_config_lock() {
         .spawn()
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(700));
-    assert!(child.try_wait().unwrap().is_none(), "server add must wait for the lock");
-    assert!(!sx.cfg.exists(), "nothing is written while the lock is held");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "server add must wait for the lock"
+    );
+    assert!(
+        !sx.cfg.exists(),
+        "nothing is written while the lock is held"
+    );
     drop(lock_file);
     let mut done = None;
     for _ in 0..40 {
@@ -1380,14 +1744,30 @@ async fn t_c27_an_issuer_change_warns_and_completing_moves_the_pin() {
     let o = fx.login_out().await;
     o.ok();
     assert!(o.out.contains("WARNING: issuer changed from"), "{}", o.out);
-    assert!(o.out.contains("127.0.0.1:1"), "the old host is named: {}", o.out);
-    assert!(o.out.contains(&fx.fake.host_port()), "the new host is named: {}", o.out);
+    assert!(
+        o.out.contains("127.0.0.1:1"),
+        "the old host is named: {}",
+        o.out
+    );
+    assert!(
+        o.out.contains(&fx.fake.host_port()),
+        "the new host is named: {}",
+        o.out
+    );
     assert!(o.out.contains("moves the pin"), "{}", o.out);
-    assert_eq!(fx.file("client.json").unwrap()["issuer"], old_issuer, "login alone does not move the pin");
+    assert_eq!(
+        fx.file("client.json").unwrap()["issuer"],
+        old_issuer,
+        "login alone does not move the pin"
+    );
     assert_eq!(fx.pending()["issuer_changed"], true);
     let url = auth_url_of(&o.out);
     fx.complete(&fx.fake.approve(&url)).await.ok();
-    assert_eq!(fx.file("client.json").unwrap()["issuer"], fx.fake.issuer(), "the pin moved");
+    assert_eq!(
+        fx.file("client.json").unwrap()["issuer"],
+        fx.fake.issuer(),
+        "the pin moved"
+    );
     // the next login is quiet
     let o = fx.login_out().await;
     o.ok();
@@ -1414,14 +1794,27 @@ async fn t_c28_only_the_flags_that_were_given_are_in_the_hint() {
     let fx = Fx::new().await;
     let xdg = fx.d.path("xdg");
     let o = raw(
-        vec!["--config".into(), fx.cfg.display().to_string(), "auth".into(), "login".into(), "srv".into()],
+        vec![
+            "--config".into(),
+            fx.cfg.display().to_string(),
+            "auth".into(),
+            "login".into(),
+            "srv".into(),
+        ],
         None,
         true,
         vec![("XDG_STATE_HOME".into(), xdg.display().to_string())],
     )
     .await;
     o.ok();
-    assert!(o.out.contains(&format!("mcp-lazy-gateway --config {} auth complete", fx.cfg.display())), "{}", o.out);
+    assert!(
+        o.out.contains(&format!(
+            "mcp-lazy-gateway --config {} auth complete",
+            fx.cfg.display()
+        )),
+        "{}",
+        o.out
+    );
     assert!(!o.out.contains("--state-dir"), "{}", o.out);
     assert!(xdg.join("mcp-lazy-gateway/oauth/srv/pending.json").exists());
 }
@@ -1444,7 +1837,10 @@ async fn t_c29_the_test_switch_is_announced_on_stderr() {
     let fx = Fx::new().await;
     let o = fx.login_out().await;
     o.ok();
-    assert!(!o.err.trim().is_empty(), "one line on stderr says the loopback switch is on");
+    assert!(
+        !o.err.trim().is_empty(),
+        "one line on stderr says the loopback switch is on"
+    );
     assert_eq!(o.err.trim().lines().count(), 1, "{}", o.err);
 }
 
@@ -1460,10 +1856,20 @@ async fn t_c30_the_gateway_refuses_oauth_servers_in_this_build() {
         let r = h.call("o", "echo", json!({"text": "x"})).await;
         assert!(is_error(&r), "{r}");
         let t = text_of(&r);
-        assert!(t.contains("not supported by the gateway in this build"), "{t}");
+        assert!(
+            t.contains("not supported by the gateway in this build"),
+            "{t}"
+        );
         assert!(!t.contains("circuit breaker"), "{t}");
     }
-    assert_eq!(h.gw.slot_for_test("o").unwrap().failures(), 0, "the breaker is not counted");
+    assert_eq!(
+        h.gw.slot_for_test("o").unwrap().failures(),
+        0,
+        "the breaker is not counted"
+    );
     assert_eq!(web.received(), 0);
-    assert!(web.auth_seen().is_empty(), "nothing at all was sent to the server");
+    assert!(
+        web.auth_seen().is_empty(),
+        "nothing at all was sent to the server"
+    );
 }
