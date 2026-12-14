@@ -7,8 +7,46 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- OAuth 2.1 client for http servers (`"auth": "oauth"`, optional `oauth.scopes`, `oauth.client_id`,
+  `oauth.redirect_uri`): protected resource and authorization server discovery (RFC 9728, RFC 8414 or OpenID
+  Connect), dynamic client registration, PKCE S256, the RFC 8707 `resource` (a different `resource` in the
+  metadata is refused), RFC 9207 `iss` checks, an issuer pin, https-only endpoints, single-use pending logins, and
+  tokens in 0600 files under `<state dir>/oauth/<server>/` guarded by a `flock`. Secrets are scrubbed and never
+  printed.
+- The gateway uses the OAuth tokens: the access token is refreshed ahead of its expiry under a lock shared by all
+  processes (a running connection picks the new token up without reconnecting), and a 401 at connect refreshes
+  the token and reconnects once.
+- `mcp_call` (and `mcp_tools` naming one server) on a server that needs a login returns an `auth` error with the
+  authorization URL, the `auth host:` line and the `auth complete` command (also in `_meta`), and reuses a pending
+  login with 3 minutes or more left. A changed issuer or url, or a failed discovery, gets no URL and points to
+  `auth login`.
+- `mcp_servers` shows `auth` (`null` or the OAuth state) per server.
+- Error class `auth` and the call outcome `auth-rejected`. Login-required replies, failed refreshes and 401/403
+  answers never count toward the circuit breaker.
+- `auth status|login|complete|logout`: log in from the command line or from chat (open the printed URL, paste the
+  address the browser ends on into `auth complete`). `auth login` prints the authorization host on its own line.
+- `server add NAME --url URL [--auth oauth] [--scope S]... [--client-id ID] [--description T] [--prod]`: add an http
+  server to servers.json (takes and prints no secrets, no `allow` list).
+- Audit record kinds `login-start`, `login-complete`, `refresh-failure`, `logout` and `server-add`.
+- OAuth hardening: the default redirect is `http://localhost:47613/callback/<server>`, so a code for another
+  server's login is refused before any request; `auth login` and login-required replies also print `issuer host:`
+  and `token host:` lines and a `WARNING` when the authorization and token endpoints are on different hosts; URLs
+  named by a server must be plain ASCII and endpoints are stored as parsed URLs; tokens and client secrets shorter
+  than 16 characters are refused; text of an authorization server is shown as `the authorization server said:
+  "..."` in printable ASCII; more internal IP literals are refused (CGNAT-like, benchmarking, reserved, multicast,
+  site-local, 6to4, local-use NAT64); the `auth complete` hint reads the address from stdin through a quoted
+  heredoc.
+- A token refresh runs on its own task, so a call that times out or is cancelled does not lose a rotated refresh
+  token; a 401 on `tools/list` is an `auth` error that refreshes the token and lets the next call reconnect; a
+  listing without `server` reads the stored files only; a pending login is reused only when the scopes, the static
+  `client_id` and the `redirect_uri` still match the configuration.
+
 ### Changed
 
+- A 401 in the middle of a call on an OAuth server refreshes the token and reconnects on the next call, but the
+  call itself is never resent: it is reported as an `auth` error and audited as `auth-rejected`.
 - README: the suggested Claude Code `allow` rules no longer include the `Bash(mcp-lazy-gateway * <subcommand> *)`
   form, which Claude Code warns allows any option (`--state-dir`, `--config`); the `ask` rules keep both forms.
 

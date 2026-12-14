@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use mcp_lazy_gateway::audit::{self, FileAudit};
+use mcp_lazy_gateway::authcli::{self, AuthOp, ServerAddArgs};
 use mcp_lazy_gateway::child::Knobs;
 use mcp_lazy_gateway::config;
 use mcp_lazy_gateway::gateway::Gateway;
 use mcp_lazy_gateway::import::{self, ImportOpts};
 use mcp_lazy_gateway::log::{default_state_dir, ProfileLog};
+use mcp_lazy_gateway::oauth::OAuthEnv;
 use mcp_lazy_gateway::policycli::{self, PolicyOp};
 use mcp_lazy_gateway::profilecli::{self, ProfileOp};
 use mcp_lazy_gateway::scrub::Scrubber;
@@ -21,7 +23,7 @@ use serde_json::json;
 #[command(name = "mcp-lazy-gateway", version, about)]
 struct Cli {
     /// Path to servers.json (default: ~/.config/mcp-lazy-gateway/servers.json); for
-    /// import-claude, policy, profile and common the file that is edited
+    /// import-claude, policy, profile, common, auth and server the file that is read or edited
     #[arg(long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
 
@@ -78,6 +80,17 @@ enum Command {
     Common {
         #[command(subcommand)]
         action: CommonAction,
+    },
+    /// Log in to servers with `"auth": "oauth"`: show the state, start and complete a
+    /// login, or forget the local tokens
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+    /// Add a server to servers.json (takes and prints no secrets)
+    Server {
+        #[command(subcommand)]
+        action: ServerAction,
     },
     /// Verify the hash chain of an audit file; exit 0 if intact, 1 if broken
     AuditVerify {
@@ -154,6 +167,130 @@ enum CommonAction {
         #[arg(required = true, num_args = 1..)]
         servers: Vec<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum AuthAction {
+    /// Print the login state of one OAuth server or of all of them (no network)
+    Status {
+        /// The server (default: all with "auth": "oauth")
+        server: Option<String>,
+    },
+    /// Start a login: print the authorization URL to open in a browser
+    Login { server: String },
+    /// Finish a login with the address the browser ended on
+    Complete {
+        /// The full address from the browser's address bar; `-` reads one line from stdin
+        url: String,
+    },
+    /// Delete the local tokens and the pending login (the server is not contacted)
+    Logout {
+        server: String,
+        /// Also delete the client registration and the issuer pin
+        #[arg(long)]
+        forget_client: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ServerAction {
+    /// Add an http server (every tool allowed; edit servers.json to restrict)
+    Add {
+        name: String,
+        /// The MCP endpoint (no userinfo, no query)
+        #[arg(long, value_name = "URL")]
+        url: String,
+        /// Authenticate with OAuth (log in afterwards with `auth login`)
+        #[arg(long, value_parser = ["oauth"])]
+        auth: Option<String>,
+        /// A scope to request (repeat the flag); needs --auth
+        #[arg(long = "scope", value_name = "SCOPE", requires = "auth")]
+        scopes: Vec<String>,
+        /// A client id registered by hand (instead of dynamic registration); needs --auth
+        #[arg(long, value_name = "ID", requires = "auth")]
+        client_id: Option<String>,
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        /// Mark the server as production
+        #[arg(long)]
+        prod: bool,
+    },
+}
+
+/// The test switch that lets the OAuth client use http for loopback IP literals.
+const TEST_HTTP_LOOPBACK: &str = "MCP_LAZY_GATEWAY_TEST_OAUTH_HTTP_LOOPBACK";
+
+fn insecure_loopback() -> bool {
+    std::env::var_os(TEST_HTTP_LOOPBACK).is_some_and(|v| v == "1")
+}
+
+/// Run an `auth` command and print its result.
+async fn run_auth(config: Option<PathBuf>, state_dir: Option<PathBuf>, op: AuthOp) -> ExitCode {
+    let hint_flags = authcli::hint_flags(config.as_deref(), state_dir.as_deref());
+    let paths = || -> Result<(PathBuf, PathBuf), String> {
+        let config = config.map_or_else(default_config_path, Ok)?;
+        let state_dir = state_dir.map_or_else(default_state_dir, Ok)?;
+        Ok((config, state_dir))
+    };
+    let (config, state_dir) = match paths() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mcp-lazy-gateway: auth: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let insecure = insecure_loopback();
+    if insecure {
+        eprintln!(
+            "mcp-lazy-gateway: auth: {TEST_HTTP_LOOPBACK} is set; http to loopback IPs is \
+             accepted (tests only)"
+        );
+    }
+    let env = OAuthEnv {
+        insecure_loopback: insecure,
+        hint_flags,
+        ..OAuthEnv::default()
+    };
+    match authcli::run(&config, &state_dir, env, &op).await {
+        Ok(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("mcp-lazy-gateway: auth: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Run `server add` and print its result.
+fn run_server_add(
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    args: ServerAddArgs,
+) -> ExitCode {
+    let paths = || -> Result<(PathBuf, PathBuf), String> {
+        let config = config.map_or_else(default_config_path, Ok)?;
+        let state_dir = state_dir.map_or_else(default_state_dir, Ok)?;
+        Ok((config, state_dir))
+    };
+    let (config, state_dir) = match paths() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mcp-lazy-gateway: server: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match authcli::server_add(&config, &state_dir, &args) {
+        Ok(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("mcp-lazy-gateway: server: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Run a `profile` / `common` command and print its result.
@@ -287,6 +424,42 @@ async fn main() -> ExitCode {
             };
             run_profile("common", cli.config, cli.state_dir, op)
         }
+        Some(Command::Auth { action }) => {
+            let op = match action {
+                AuthAction::Status { server } => AuthOp::Status(server),
+                AuthAction::Login { server } => AuthOp::Login(server),
+                AuthAction::Complete { url } => AuthOp::Complete(url),
+                AuthAction::Logout {
+                    server,
+                    forget_client,
+                } => AuthOp::Logout {
+                    server,
+                    forget_client,
+                },
+            };
+            run_auth(cli.config, cli.state_dir, op).await
+        }
+        Some(Command::Server { action }) => {
+            let ServerAction::Add {
+                name,
+                url,
+                auth,
+                scopes,
+                client_id,
+                description,
+                prod,
+            } = action;
+            let args = ServerAddArgs {
+                name,
+                url,
+                oauth: auth.is_some(),
+                scopes,
+                client_id,
+                description,
+                prod,
+            };
+            run_server_add(cli.config, cli.state_dir, args)
+        }
         Some(Command::AuditVerify { file }) => match audit::verify_file(&file) {
             Ok(n) => {
                 println!("ok: {n} record(s), chain intact");
@@ -308,6 +481,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    let hint_flags = authcli::hint_flags(cli.config.as_deref(), cli.state_dir.as_deref());
     let path = match cli.config {
         Some(p) => p,
         None => default_config_path()?,
@@ -362,8 +536,30 @@ async fn run(cli: Cli) -> Result<(), String> {
         snap.visible_server_names().len(),
         audit.path().display()
     );
+    // OAuth servers keep their files in the state dir; the hint flags make the commands the
+    // gateway prints work for this gateway's paths.
+    let insecure = insecure_loopback();
+    if insecure {
+        log.write(
+            "warn",
+            None,
+            &format!(
+                "{TEST_HTTP_LOOPBACK} is set; http to loopback IPs is accepted for OAuth \
+                 servers (tests only)"
+            ),
+        );
+    }
+    let knobs = Knobs {
+        oauth: OAuthEnv {
+            state_dir: Some(state_dir.clone()),
+            insecure_loopback: insecure,
+            hint_flags,
+            ..OAuthEnv::default()
+        },
+        ..Knobs::default()
+    };
     // Startup touches no network: children connect lazily on first use.
-    let gateway = Gateway::new(reloader, log, scrubber, Knobs::default(), audit);
+    let gateway = Gateway::new(reloader, log, scrubber, knobs, audit);
 
     let sweeper = {
         let gw = gateway.clone();

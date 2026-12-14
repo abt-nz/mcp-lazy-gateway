@@ -45,12 +45,14 @@ pub fn http(extra: &str) -> String {
 }
 
 pub mod fake_http;
+pub mod fake_oauth;
 
 use mcp_lazy_gateway::audit::RecordingAudit;
 use mcp_lazy_gateway::child::Knobs;
 use mcp_lazy_gateway::config::Reloader;
 use mcp_lazy_gateway::gateway::{CallArgs, Gateway};
 use mcp_lazy_gateway::log::ProfileLog;
+use mcp_lazy_gateway::oauth::OAuthEnv;
 use mcp_lazy_gateway::scrub::Scrubber;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -94,10 +96,28 @@ impl Harness {
 }
 
 pub fn harness_with(config: &str, knobs: Knobs) -> Harness {
+    harness_inner(config, knobs, false)
+}
+
+/// A harness whose gateway keeps OAuth state in the harness state dir (`<state>/oauth/`)
+/// and accepts http for loopback IP literals (the fakes).
+pub fn harness_oauth(config: &str, knobs: Knobs) -> Harness {
+    harness_inner(config, knobs, true)
+}
+
+fn harness_inner(config: &str, mut knobs: Knobs, oauth: bool) -> Harness {
     let dir = TmpDir::new("gw");
     let cfg_path = dir.path("servers.json");
     write600(&cfg_path, config);
     let state_dir = dir.path("state");
+    if oauth {
+        knobs.oauth = OAuthEnv {
+            state_dir: Some(state_dir.clone()),
+            insecure_loopback: true,
+            lock_timeout: std::time::Duration::from_secs(5),
+            ..OAuthEnv::default()
+        };
+    }
     let scrubber = Arc::new(Scrubber::new());
     let log = Arc::new(ProfileLog::open(&state_dir, None, scrubber.clone()).unwrap());
     let audit = Arc::new(RecordingAudit::default());

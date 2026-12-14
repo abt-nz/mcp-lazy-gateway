@@ -118,7 +118,16 @@ impl Scrubber {
         }
         let mut guard = self.forms.write().unwrap_or_else(|e| e.into_inner());
         for f in new {
-            if f.len() >= MIN_SECRET_LEN && !guard.by_age.contains(&f) {
+            if f.len() < MIN_SECRET_LEN {
+                continue;
+            }
+            // A value that is registered again becomes the newest entry, so a secret that is
+            // still in use is the last one to be evicted.
+            if let Some(i) = guard.by_age.iter().position(|x| *x == f) {
+                if let Some(same) = guard.by_age.remove(i) {
+                    guard.by_age.push_back(same);
+                }
+            } else {
                 guard.by_age.push_back(f.clone());
                 guard.by_len.push(f);
             }
@@ -205,6 +214,23 @@ mod tests {
         // The oldest (the long static literal) goes first; the newest stay known.
         let last = format!("rot-{:06}", MAX_FORMS + 9);
         assert!(!s.scrub(&last).contains("rot-"));
+        let g = s.forms.read().unwrap();
+        assert!(g.by_age.len() <= MAX_FORMS && g.by_len.len() == g.by_age.len());
+    }
+
+    #[test]
+    fn a_registered_again_secret_is_not_evicted() {
+        let s = Scrubber::new();
+        s.add_secret("live-oauth-token-0123456789");
+        for i in 0..(MAX_FORMS + 10) {
+            s.add_secret(&format!("rot-{i:06}"));
+            if i % 100 == 0 {
+                s.add_secret("live-oauth-token-0123456789");
+            }
+        }
+        s.add_secret("live-oauth-token-0123456789");
+        let out = s.scrub("x live-oauth-token-0123456789 y");
+        assert!(!out.contains("live-oauth"));
         let g = s.forms.read().unwrap();
         assert!(g.by_age.len() <= MAX_FORMS && g.by_len.len() == g.by_age.len());
     }

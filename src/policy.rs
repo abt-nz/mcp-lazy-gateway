@@ -92,6 +92,8 @@ mod tests {
             allow: Some(allow.iter().map(|s| s.to_string()).collect()),
             deny: deny.iter().map(|s| s.to_string()).collect(),
             pin: None,
+            auth: None,
+            oauth: None,
         }
     }
 
