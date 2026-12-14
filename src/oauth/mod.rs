@@ -118,6 +118,8 @@ pub enum LoginReason {
     UrlChanged,
     IssuerChanged,
     RejectedAfterRefresh,
+    /// The server rejected the access token and there is no refresh token to replace it.
+    Rejected,
 }
 
 impl LoginReason {
@@ -131,6 +133,7 @@ impl LoginReason {
             LoginReason::UrlChanged => "url-changed",
             LoginReason::IssuerChanged => "issuer-changed",
             LoginReason::RejectedAfterRefresh => "rejected-after-refresh",
+            LoginReason::Rejected => "rejected",
         }
     }
 
@@ -146,6 +149,9 @@ impl LoginReason {
             LoginReason::UrlChanged => "the server url changed since the last login",
             LoginReason::IssuerChanged => "the authorization server changed since the last login",
             LoginReason::RejectedAfterRefresh => "the server rejected a freshly refreshed token",
+            LoginReason::Rejected => {
+                "the server rejected the access token and there is no refresh token"
+            }
         }
     }
 }

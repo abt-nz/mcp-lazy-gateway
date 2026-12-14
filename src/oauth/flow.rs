@@ -75,6 +75,22 @@ struct ParsedToken {
     scope: Option<String>,
 }
 
+/// A lifetime in seconds: an integer, a numeric string or a finite float (truncated).
+/// Negative and non-numeric values give `None`.
+fn lifetime_s(v: &Value) -> Option<u64> {
+    let float = |f: f64| (f.is_finite() && f >= 0.0).then_some(f.min(1e12) as u64);
+    match v {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().and_then(float)),
+        Value::String(s) => {
+            let s = s.trim();
+            s.parse::<u64>()
+                .ok()
+                .or_else(|| s.parse::<f64>().ok().and_then(float))
+        }
+        _ => None,
+    }
+}
+
 fn parse_token_response(v: &Value) -> Result<ParsedToken, String> {
     let access = v
         .get("access_token")
@@ -88,7 +104,7 @@ fn parse_token_response(v: &Value) -> Result<ParsedToken, String> {
     }
     let expires_in = match v.get("expires_in") {
         None | Some(Value::Null) => None,
-        Some(x) => match x.as_u64() {
+        Some(x) => match lifetime_s(x) {
             Some(n) if n > 0 => Some(n.min(315_360_000)),
             _ => return Err("token response has an invalid expires_in".into()),
         },
@@ -110,6 +126,13 @@ fn parse_token_response(v: &Value) -> Result<ParsedToken, String> {
         expires_in,
         scope,
     })
+}
+
+/// How long before expiry a token is refreshed: 120 s plus jitter, but at most half of
+/// the token's lifetime, so a short-lived token is not refreshed on every call.
+fn refresh_margin(jitter_s: u64, obtained_at: i64, exp: i64) -> i64 {
+    let base = 120 + i64::try_from(jitter_s).unwrap_or(0);
+    base.min((exp - obtained_at) / 2).max(0)
 }
 
 fn expires_at(now: i64, expires_in: Option<u64>) -> Option<i64> {
@@ -331,7 +354,7 @@ impl OAuthServer {
         let Some(exp) = t1.expires_at else {
             return Ok(self.publish(&t1));
         };
-        let margin = 120 + i64::try_from(self.jitter_s).unwrap_or(0);
+        let margin = refresh_margin(self.jitter_s, t1.obtained_at, exp);
         if now < exp - margin {
             return Ok(self.publish(&t1));
         }
@@ -373,10 +396,12 @@ impl OAuthServer {
             return Ok(self.publish(&t2));
         }
         let Some(rt) = t2.refresh_token.clone() else {
-            return Err(self.login_required(
-                LoginReason::ExpiredNoRefresh,
-                LoginReason::ExpiredNoRefresh.text(),
-            ));
+            let reason = if rejected.is_some() {
+                LoginReason::Rejected
+            } else {
+                LoginReason::ExpiredNoRefresh
+            };
+            return Err(self.login_required(reason, reason.text()));
         };
         self.scrubber.add_secret(&t2.access_token);
         self.scrubber.add_secret(&rt);
@@ -387,6 +412,12 @@ impl OAuthServer {
                 "no client registration is stored",
             ));
         };
+        if cr.client_id != t2.client_id || !urls::same(&cr.issuer, &t2.issuer) {
+            return Err(self.login_required(
+                LoginReason::ClientRejected,
+                "stored tokens do not match the client registration",
+            ));
+        }
         if let Some(s) = &cr.client_secret {
             self.scrubber.add_secret(s);
         }
@@ -719,11 +750,12 @@ pub async fn complete_login(env: &OAuthEnv, pasted: &str) -> Result<CompleteRepo
         client_id: pending.client_id.clone(),
         obtained_at: now,
     };
-    store::write_json(&dir.join(store::TOKENS_FILE), &tokens)
-        .map_err(|e| fail("token-error", e))?;
+    // The client record first: tokens must never be stored without their registration.
     if let Some(pc) = &pending.pending_client {
         store::write_json(&dir.join(store::CLIENT_FILE), pc).map_err(|e| fail("token-error", e))?;
     }
+    store::write_json(&dir.join(store::TOKENS_FILE), &tokens)
+        .map_err(|e| fail("token-error", e))?;
     drop(lock);
     Ok(CompleteReport {
         issuer_host: urls::host_label_of(&pending.issuer),
@@ -839,11 +871,45 @@ mod tests {
             json!({"access_token": "x", "token_type": "mac"}),
             json!({"access_token": "x"}),
             json!({"access_token": "x", "token_type": "Bearer", "expires_in": 0}),
-            json!({"access_token": "x", "token_type": "Bearer", "expires_in": "60"}),
+            json!({"access_token": "x", "token_type": "Bearer", "expires_in": "abc"}),
+            json!({"access_token": "x", "token_type": "Bearer", "expires_in": "-5"}),
+            json!({"access_token": "x", "token_type": "Bearer", "expires_in": "0"}),
+            json!({"access_token": "x", "token_type": "Bearer", "expires_in": -1}),
+            json!({"access_token": "x", "token_type": "Bearer", "expires_in": -1.5}),
+            json!({"access_token": "x", "token_type": "Bearer", "expires_in": 0.5}),
+            json!({"access_token": "x", "token_type": "Bearer", "expires_in": "inf"}),
+            json!({"access_token": "x", "token_type": "Bearer", "expires_in": "NaN"}),
+            json!({"access_token": "x", "token_type": "Bearer", "expires_in": true}),
             json!({"access_token": "x", "token_type": "Bearer", "refresh_token": 5}),
         ] {
             assert!(parse_token_response(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn expires_in_accepts_integer_string_and_float() {
+        let with = |x: Value| {
+            let v = json!({"access_token": "x", "token_type": "Bearer", "expires_in": x});
+            parse_token_response(&v).map(|p| p.expires_in)
+        };
+        assert_eq!(with(json!(3600)), Ok(Some(3600)));
+        assert_eq!(with(json!("3600")), Ok(Some(3600)));
+        assert_eq!(with(json!(" 60 ")), Ok(Some(60)));
+        assert_eq!(with(json!(3600.0)), Ok(Some(3600)));
+        assert_eq!(with(json!(3599.9)), Ok(Some(3599)));
+        assert_eq!(with(json!("3599.9")), Ok(Some(3599)));
+        assert_eq!(with(json!(1e15)), Ok(Some(315_360_000)));
+    }
+
+    #[test]
+    fn refresh_margin_is_at_most_half_the_lifetime() {
+        // a long-lived token: 120 s plus the jitter
+        assert_eq!(refresh_margin(30, 1_000, 1_000 + 3600), 150);
+        // a 60 s token: half of it, not 120 s
+        assert_eq!(refresh_margin(30, 1_000, 1_060), 30);
+        assert_eq!(refresh_margin(0, 1_000, 1_001), 0);
+        // never negative
+        assert_eq!(refresh_margin(10, 1_000, 900), 0);
     }
 
     #[test]

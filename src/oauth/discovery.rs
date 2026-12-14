@@ -92,16 +92,31 @@ async fn probe(
     Ok((status, challenge))
 }
 
-/// The first of `candidates` that answers 200 with a JSON object.
-async fn first_object(client: &reqwest::Client, candidates: &[Url]) -> Option<(usize, Value)> {
+/// The first of `candidates` that answers 200 with a JSON object. When none does, the
+/// error is `Some(message)` if every miss was a network error, a timeout or a 5xx (no
+/// candidate gave a definitive answer, so trying again later may work), else `None`.
+async fn first_object(
+    client: &reqwest::Client,
+    candidates: &[Url],
+) -> Result<(usize, Value), Option<String>> {
+    let mut unreachable: Option<String> = None;
+    let mut definitive = false;
     for (i, u) in candidates.iter().enumerate() {
-        if let Ok((200, v)) = http::get_json(client, u).await {
-            if v.is_object() {
-                return Some((i, v));
+        match http::get_json(client, u).await {
+            Ok((200, v)) if v.is_object() => return Ok((i, v)),
+            Ok((status, _)) if status >= 500 => {
+                unreachable.get_or_insert_with(|| {
+                    format!("cannot reach {}: HTTP {status}", urls::host_label(u))
+                });
             }
+            Ok(_) => definitive = true,
+            Err(m) if m.starts_with("cannot reach") => {
+                unreachable.get_or_insert(m);
+            }
+            Err(_) => definitive = true,
         }
     }
-    None
+    Err(unreachable.filter(|_| !definitive))
 }
 
 /// Run the discovery for `srv`. Every URL goes through the https-only rule first.
@@ -127,19 +142,23 @@ pub async fn discover(srv: &OAuthServer) -> Result<Discovered, AuthFailure> {
     for u in &prm_urls {
         candidates.push(urls::check_endpoint(u, env).map_err(AuthFailure::Fatal)?);
     }
-    let Some((_, prm)) = first_object(&client, &candidates).await else {
-        let tried: Vec<String> = candidates.iter().map(|u| urls::show(u.as_str())).collect();
-        return fatal(format!(
-            "no OAuth discovery for {host}: the server answered {status} {} a resource_metadata \
-             challenge and {} returned no metadata; it does not support MCP OAuth (keep a \
-             direct connection)",
-            if challenge.resource_metadata.is_some() {
-                "with"
-            } else {
-                "without"
-            },
-            tried.join(", ")
-        ));
+    let prm = match first_object(&client, &candidates).await {
+        Ok((_, prm)) => prm,
+        Err(Some(m)) => return Err(AuthFailure::Transient(m)),
+        Err(None) => {
+            let tried: Vec<String> = candidates.iter().map(|u| urls::show(u.as_str())).collect();
+            return fatal(format!(
+                "no OAuth discovery for {host}: the server answered {status} {} a \
+                 resource_metadata challenge and {} returned no metadata; it does not support \
+                 MCP OAuth (keep a direct connection)",
+                if challenge.resource_metadata.is_some() {
+                    "with"
+                } else {
+                    "without"
+                },
+                tried.join(", ")
+            ));
+        }
     };
 
     let resource = match prm.get("resource").and_then(Value::as_str) {
@@ -170,12 +189,16 @@ pub async fn discover(srv: &OAuthServer) -> Result<Discovered, AuthFailure> {
     for (u, _) in &as_candidates {
         meta_urls.push(urls::check_endpoint(u, env).map_err(AuthFailure::Fatal)?);
     }
-    let Some((idx, meta)) = first_object(&client, &meta_urls).await else {
-        let tried: Vec<String> = meta_urls.iter().map(|u| urls::show(u.as_str())).collect();
-        return fatal(format!(
-            "no authorization server metadata at {}",
-            tried.join(", ")
-        ));
+    let (idx, meta) = match first_object(&client, &meta_urls).await {
+        Ok(found) => found,
+        Err(Some(m)) => return Err(AuthFailure::Transient(m)),
+        Err(None) => {
+            let tried: Vec<String> = meta_urls.iter().map(|u| urls::show(u.as_str())).collect();
+            return fatal(format!(
+                "no authorization server metadata at {}",
+                tried.join(", ")
+            ));
+        }
     };
     let metadata_source = as_candidates[idx].1;
 
@@ -225,4 +248,71 @@ pub async fn discover(srv: &OAuthServer) -> Result<Discovered, AuthFailure> {
         prm_scopes,
         metadata_source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A loopback server answering every request with `reply`; returns its url.
+    async fn serve(reply: &'static str) -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(reply.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        Url::parse(&format!("http://127.0.0.1:{port}/m")).unwrap()
+    }
+
+    async fn closed_port() -> Url {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        Url::parse(&format!("http://127.0.0.1:{port}/m")).unwrap()
+    }
+
+    const NOT_FOUND: &str =
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const BUSY: &str =
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const OBJECT: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                          Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+    const LIST: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                        Content-Length: 2\r\nConnection: close\r\n\r\n[]";
+
+    #[tokio::test]
+    async fn first_object_tells_unreachable_from_definitive_misses() {
+        let client = reqwest::Client::new();
+        let down = closed_port().await;
+        let busy = serve(BUSY).await;
+        let gone = serve(NOT_FOUND).await;
+        let list = serve(LIST).await;
+        let ok = serve(OBJECT).await;
+
+        // all unreachable or 5xx: transient, naming the host
+        let m = first_object(&client, &[down.clone(), busy.clone()])
+            .await
+            .unwrap_err()
+            .unwrap();
+        assert!(m.starts_with("cannot reach 127.0.0.1"), "{m}");
+        let m = first_object(&client, &[busy.clone()])
+            .await
+            .unwrap_err()
+            .unwrap();
+        assert!(m.contains("cannot reach") && m.contains("503"), "{m}");
+        // any definitive 4xx or non-object answer: not transient
+        let miss = first_object(&client, &[down.clone(), gone]).await;
+        assert_eq!(miss.unwrap_err(), None);
+        let miss = first_object(&client, &[busy, list]).await;
+        assert_eq!(miss.unwrap_err(), None);
+        // an object still wins after a miss
+        let (i, _) = first_object(&client, &[down, ok]).await.unwrap();
+        assert_eq!(i, 1);
+    }
 }

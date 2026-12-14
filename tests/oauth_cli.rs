@@ -974,6 +974,22 @@ async fn t_c13_a_state_mismatch_consumes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_c13_the_client_record_is_written_before_the_tokens() {
+    let fx = Fx::new().await;
+    let url = fx.login().await;
+    let redirect = fx.fake.approve(&url);
+    assert!(!fx.has("client.json"), "a dynamic registration is pending");
+    // tokens.json cannot be written: a directory sits where the file goes
+    std::fs::create_dir(fx.dir().join("tokens.json")).unwrap();
+    fx.complete(&redirect).await.fails();
+    assert!(
+        fx.file("client.json").is_some(),
+        "the registration is stored even when the tokens cannot be"
+    );
+    assert!(fx.dir().join("tokens.json").is_dir());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c13_repeated_parameters_are_refused() {
     let fx = Fx::new().await;
     *fx.fake.iss_mode.lock().unwrap() = IssMode::Correct;

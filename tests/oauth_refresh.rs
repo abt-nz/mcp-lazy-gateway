@@ -123,7 +123,7 @@ impl Rig {
             resource: resource.to_string(),
             resource_canon: canon(resource).unwrap(),
             client_id: CLIENT_ID.to_string(),
-            obtained_at: store::now_s(),
+            obtained_at: store::now_s() - 3600,
         };
         store::ensure_dir(&self.dir()).unwrap();
         store::write_json(&self.dir().join(store::TOKENS_FILE), &t).unwrap();
@@ -139,6 +139,19 @@ impl Rig {
     fn tokens(&self) -> Option<Tokens> {
         let log = ProfileLog::discard(Arc::new(Scrubber::new()));
         store::read_json(&self.dir().join(store::TOKENS_FILE), &log).unwrap()
+    }
+
+    /// Rewrite `obtained_at` of the stored tokens.
+    fn set_obtained_at(&self, at: i64) {
+        let mut t = self.tokens().unwrap();
+        t.obtained_at = at;
+        store::write_json(&self.dir().join(store::TOKENS_FILE), &t).unwrap();
+    }
+
+    fn set_client(&self, f: impl FnOnce(&mut ClientRecord)) {
+        let mut c = self.client();
+        f(&mut c);
+        store::write_json(&self.dir().join(store::CLIENT_FILE), &c).unwrap();
     }
 
     fn tokens_bytes(&self) -> Vec<u8> {
@@ -620,4 +633,95 @@ async fn t_r_refresh_error_text_has_no_secret_and_is_capped() {
     for s in &secrets {
         assert!(!all.contains(s.as_str()), "secret in audit or log");
     }
+}
+
+#[tokio::test]
+async fn t_r11_a_short_lived_token_is_not_refreshed_on_every_call() {
+    let rig = Rig::new().await;
+    // a 60 s token obtained just now: the margin is half of its life (30 s), not 120 s
+    let (a, _) = rig.seed_live(60);
+    rig.set_obtained_at(now());
+    let (srv, _, _) = rig.server(300);
+    assert_eq!(srv.ensure_fresh().await.unwrap(), a);
+    assert_eq!(rig.refresh_requests(), 0);
+    // in the last half of its life (80 s margin of a 160 s token) it is refreshed
+    rig.seed_live(60);
+    rig.set_obtained_at(now() - 100);
+    let t = rig.tokens().unwrap();
+    let new_a = srv.ensure_fresh().await.unwrap();
+    assert_ne!(new_a, t.access_token);
+    assert_eq!(rig.refresh_requests(), 1);
+}
+
+#[tokio::test]
+async fn t_r12_tokens_that_do_not_match_the_client_registration_are_not_refreshed() {
+    for case in ["client_id", "issuer"] {
+        let rig = Rig::new().await;
+        rig.seed_live(60);
+        rig.set_client(|c| match case {
+            "client_id" => c.client_id = "fake-client-other".to_string(),
+            _ => c.issuer = "https://other-as.example.com".to_string(),
+        });
+        let (srv, _, _) = rig.server(300);
+        let err = srv.ensure_fresh().await.unwrap_err();
+        match &err {
+            AuthFailure::LoginRequired {
+                reason: LoginReason::ClientRejected,
+                detail,
+                ..
+            } => assert!(detail.contains("do not match the client registration"), "{detail}"),
+            _ => panic!("{case}: {err:?}"),
+        }
+        assert_eq!(rig.refresh_requests(), 0, "{case}: no request was sent");
+        assert_eq!(rig.fake.token_forms.lock().unwrap().len(), 0, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn t_r13_a_rejected_token_without_a_refresh_token_is_a_rejection() {
+    let rig = Rig::new().await;
+    rig.seed_tokens("fake-access-old-3", None, Some(now() + 3600));
+    let (srv, _, _) = rig.server(300);
+    let err = srv.force_refresh("fake-access-old-3").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AuthFailure::LoginRequired {
+                reason: LoginReason::Rejected,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(rig.refresh_requests(), 0);
+}
+
+async fn assert_start_login_refused(rig: &Rig, want: LoginReason) {
+    let (srv, audit, _) = rig.server(300);
+    let err = srv.start_login(LoginOrigin::McpCall).await.unwrap_err();
+    match err {
+        AuthFailure::LoginRequired { reason, info, .. } => {
+            assert_eq!(reason, want);
+            assert!(info.is_none(), "no login URL is offered");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!rig.dir().join(store::PENDING_FILE).exists());
+    assert_eq!(rig.fake.registrations(), 0);
+    assert!(auth_events(&audit, "login-start").is_empty());
+}
+
+#[tokio::test]
+async fn t_r14_a_tool_call_login_never_moves_the_issuer_pin() {
+    let rig = Rig::new().await;
+    rig.set_client(|c| c.issuer = "https://old-as.example.com".to_string());
+    assert_start_login_refused(&rig, LoginReason::IssuerChanged).await;
+    assert_eq!(rig.client().issuer, "https://old-as.example.com");
+}
+
+#[tokio::test]
+async fn t_r14_a_tool_call_login_after_a_url_change_is_refused() {
+    let rig = Rig::new().await;
+    rig.set_client(|c| c.resource_canon = canon("https://old.example.com/mcp").unwrap());
+    assert_start_login_refused(&rig, LoginReason::UrlChanged).await;
 }

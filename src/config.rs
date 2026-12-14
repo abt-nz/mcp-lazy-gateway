@@ -395,6 +395,8 @@ fn is_loopback_literal(host: &str) -> bool {
 
 const OAUTH_URL_MSG: &str = "with \"auth\": \"oauth\" the url must be https:// \
      (http:// only for a loopback IP literal)";
+const OAUTH_URL_QUERY_MSG: &str =
+    "with \"auth\": \"oauth\" the url must not have a query or fragment";
 const OAUTH_SCOPE_MSG: &str = "oauth.scopes entries must be 1 to 128 printable ASCII \
      characters without space, quote or backslash";
 const OAUTH_REDIRECT_MSG: &str = "oauth.redirect_uri must be http://localhost:<port>/<path>, \
@@ -419,6 +421,9 @@ fn validate_auth(s: &ServerConfig) -> Result<(), String> {
         url.starts_with("http://") && url_host(url).is_some_and(is_loopback_literal);
     if !url.starts_with("https://") && !loopback_http {
         return Err(OAUTH_URL_MSG.into());
+    }
+    if url.contains(['?', '#']) {
+        return Err(OAUTH_URL_QUERY_MSG.into());
     }
     if s.headers
         .keys()

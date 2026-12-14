@@ -362,7 +362,7 @@ connectors that only offer OAuth (for example `https://mcp.miro.com`) can be use
 then the `scopes_supported` of its metadata, then none. `client_id` names a client you registered by hand (a public
 client, no secret) and skips dynamic registration. `redirect_uri` replaces the default
 `http://localhost:47613/callback`; it must be `http://` with `localhost`, the IPv4 loopback address or `[::1]`, an explicit port
-and no query. The `url` must be `https://`.
+and no query. The `url` must be `https://` (or `http://` with a loopback IP literal) and have no query or fragment.
 
 > The gateway process does not use these tokens yet: a call to an OAuth server returns a gateway error saying the
 > server is not supported by the gateway in this build. The commands below work and store the tokens.

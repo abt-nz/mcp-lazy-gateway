@@ -2,7 +2,7 @@
 //! for authorization server endpoints, the well-known URL builders and the parsing of
 //! `WWW-Authenticate` challenges.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use reqwest::Url;
 
@@ -94,17 +94,30 @@ fn host_ip(u: &Url) -> Option<IpAddr> {
     h.parse::<IpAddr>().ok()
 }
 
-/// Loopback, RFC 1918, link-local, unspecified, unique local (and the IPv4-mapped forms).
+/// Loopback, RFC 1918, link-local, unspecified and "this network" (0.0.0.0/8), CGNAT
+/// (100.64.0.0/10), unique local, and the IPv6 forms that embed an IPv4 address (mapped,
+/// compatible and NAT64 64:ff9b::/96), which are judged by the IPv4 address inside.
 fn is_internal_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
-            a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified()
+            let o = a.octets();
+            a.is_loopback()
+                || a.is_private()
+                || a.is_link_local()
+                || a.is_unspecified()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
         }
         IpAddr::V6(a) => {
-            if let Some(v4) = a.to_ipv4_mapped() {
-                return is_internal_ip(&IpAddr::V4(v4));
-            }
             let seg = a.segments();
+            let embedded = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+            if seg[..5] == [0; 5] && (seg[5] == 0xffff || seg[5] == 0) {
+                // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible)
+                return is_internal_ip(&IpAddr::V4(embedded(seg[6], seg[7])));
+            }
+            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6] == [0; 4] {
+                return is_internal_ip(&IpAddr::V4(embedded(seg[6], seg[7])));
+            }
             a.is_loopback()
                 || a.is_unspecified()
                 || (seg[0] & 0xfe00) == 0xfc00
@@ -397,6 +410,34 @@ mod tests {
         assert!(check_endpoint("https://[fd00::1]/x", &env(false)).is_err());
         assert!(check_endpoint("https://u:p@example.com/x", &env(false)).is_err());
         assert!(check_mcp_url("https://10.0.0.1/mcp", &env(false)).is_ok());
+    }
+
+    #[test]
+    fn more_internal_ip_forms_are_refused() {
+        for u in [
+            "https://0.0.0.0/x",
+            "https://0.1.2.3/x",
+            "https://100.64.0.1/x",
+            "https://100.127.255.254/x",
+            "https://[::10.0.0.1]/x",
+            "https://[::127.0.0.1]/x",
+            "https://[::ffff:10.0.0.1]/x",
+            "https://[64:ff9b::a00:1]/x",
+            "https://[64:ff9b::7f00:1]/x",
+            "https://[64:ff9b::100.64.0.1]/x",
+        ] {
+            assert!(check_endpoint(u, &env(false)).is_err(), "{u}");
+        }
+        for u in [
+            "https://100.63.255.255/x",
+            "https://100.128.0.1/x",
+            "https://8.8.8.8/x",
+            "https://[64:ff9b::808:808]/x",
+            "https://[64:ff9b:1::a00:1]/x",
+            "https://[2606:4700::1111]/x",
+        ] {
+            assert!(check_endpoint(u, &env(false)).is_ok(), "{u}");
+        }
     }
 
     #[test]
