@@ -35,7 +35,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
-use crate::config::{HeaderValue, ServerConfig, Transport};
+use crate::config::{AuthKind, HeaderValue, OAuthOptions, ServerConfig, Transport};
 use crate::error::{cap_chars, GwError};
 use crate::headers::HeaderResolver;
 use crate::log::ProfileLog;
@@ -85,6 +85,8 @@ pub struct ConnSpec {
     pub command: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub auth: Option<AuthKind>,
+    pub oauth: Option<OAuthOptions>,
 }
 
 impl ConnSpec {
@@ -96,6 +98,8 @@ impl ConnSpec {
             command: s.command.clone(),
             args: s.args.clone(),
             env: s.env.clone(),
+            auth: s.auth,
+            oauth: s.oauth.clone(),
         }
     }
 }
@@ -546,6 +550,14 @@ impl ChildSlot {
         &self,
         connect_timeout: Duration,
     ) -> Result<Peer<RoleClient>, GwError> {
+        // Interim: the OAuth wiring is not part of this build. Nothing is sent and the
+        // breaker is not touched. (Removed when the gateway uses the OAuth tokens.)
+        if self.spec.auth.is_some() {
+            return Err(GwError::gateway(
+                "\"auth\": \"oauth\" servers are not supported by the gateway in this build; \
+                 the auth CLI is",
+            ));
+        }
         let mut guard = self.conn.lock().await;
         if let Some(c) = guard.as_ref() {
             if !c.peer.is_transport_closed() && !self.stdio_dead.load(Ordering::SeqCst) {

@@ -14,8 +14,8 @@
 //!
 //! The `policy` CLI writes a file of its own per edit (genesis with `"source": "cli"` and
 //! `profile: null`, then one `policy-edit` record; the `profile` and `common` verbs likewise
-//! with one `profile-edit` record); `mcp_log kind=audit` shows such files in
-//! every profile.
+//! with one `profile-edit` record; the `auth` and `server add` verbs with one OAuth record);
+//! `mcp_log kind=audit` shows such files in every profile.
 //!
 //! Records never carry argument values: only key names and the serialized size. All text is
 //! scrubbed of known config secrets. If a write fails the sink refuses further
@@ -110,6 +110,9 @@ pub trait AuditSink: Send + Sync {
     fn policy_deny(&self, rec: &CallRecord);
     /// Config reload checked and applied or rejected.
     fn reload(&self, rec: &ReloadRecord);
+    /// An OAuth event (`login-start`, `refresh-failure`; see [`AUTH_KINDS`]). The data never
+    /// carries tokens, codes, verifiers, states or client secrets.
+    fn auth_event(&self, _kind: &'static str, _data: Value) {}
 }
 
 /// The default sink: does nothing.
@@ -132,6 +135,7 @@ pub enum Event {
     Finished(CallRecord, Outcome),
     Denied(CallRecord),
     Reload(ReloadRecord),
+    Auth(String, Value),
 }
 
 /// A sink that remembers events in memory.
@@ -169,6 +173,9 @@ impl AuditSink for RecordingAudit {
     }
     fn reload(&self, rec: &ReloadRecord) {
         self.push(Event::Reload(rec.clone()));
+    }
+    fn auth_event(&self, kind: &'static str, data: Value) {
+        self.push(Event::Auth(kind.to_string(), data));
     }
 }
 
@@ -311,6 +318,17 @@ impl FileAudit {
         self.append("profile-edit", data)
     }
 
+    /// An OAuth record (`login-start`, `login-complete`, `refresh-failure`, `logout`,
+    /// `server-add`). Strings are scrubbed. An `Err` means it was not written.
+    pub fn auth_record(&self, kind: &str, data: Value) -> Result<(), String> {
+        debug_assert!(AUTH_KINDS.contains(&kind), "unknown auth record kind");
+        let mut data = logview::map_strings(data, &|s| self.sc(s));
+        if let Some(o) = data.as_object_mut() {
+            o.insert("pid".into(), json!(std::process::id()));
+        }
+        self.append(kind, data)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -408,6 +426,14 @@ impl AuditSink for FileAudit {
         });
         self.append_logged("reload", data);
     }
+
+    fn auth_event(&self, kind: &'static str, data: Value) {
+        let mut data = logview::map_strings(data, &|s| self.sc(s));
+        if let Some(o) = data.as_object_mut() {
+            o.insert("pid".into(), json!(std::process::id()));
+        }
+        self.append_logged(kind, data);
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -421,13 +447,27 @@ pub struct VerifyError {
     pub reason: String,
 }
 
-const KINDS: [&str; 6] = [
+/// The kinds written by the `auth` and `server add` CLI verbs and the gateway's OAuth code.
+pub const AUTH_KINDS: [&str; 5] = [
+    "login-start",
+    "login-complete",
+    "refresh-failure",
+    "logout",
+    "server-add",
+];
+
+const KINDS: [&str; 11] = [
     "reload",
     "call-started",
     "call-finished",
     "policy-deny",
     "policy-edit",
     "profile-edit",
+    "login-start",
+    "login-complete",
+    "refresh-failure",
+    "logout",
+    "server-add",
 ];
 
 /// Split a record line into (body, hash) without re-serializing.
@@ -667,6 +707,26 @@ mod tests {
         let r: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
         assert_eq!(r["kind"], json!("policy-edit"));
         assert_eq!(r["data"]["globs"], json!(["drop_*"]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auth_records_verify_and_scrub() {
+        let dir = temp_dir("auth");
+        let scrubber = Arc::new(Scrubber::new());
+        scrubber.add_secret("fake-secret-1");
+        let log = Arc::new(ProfileLog::discard(scrubber.clone()));
+        let a = FileAudit::create(&dir, None, &sha256_hex(b"cfg"), scrubber, log).unwrap();
+        for k in AUTH_KINDS {
+            a.auth_record(k, json!({"server": "s", "note": "x fake-secret-1 y"}))
+                .unwrap();
+        }
+        let text = std::fs::read_to_string(a.path()).unwrap();
+        assert_eq!(verify_text(&text), Ok(6));
+        assert!(!text.contains("fake-secret-1"));
+        let r: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(r["kind"], json!("login-start"));
+        assert!(r["data"]["pid"].is_u64());
         let _ = std::fs::remove_dir_all(dir);
     }
 

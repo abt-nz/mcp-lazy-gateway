@@ -20,6 +20,7 @@ Status: v1. Linux and macOS only (Windows is not supported).
 - [Policy](#policy)
 - [The policy command](#the-policy-command)
 - [The profile and common commands](#the-profile-and-common-commands)
+- [OAuth servers](#oauth-servers)
 - [The four tools](#the-four-tools)
 - [Claude Code setup](#claude-code-setup)
 - [What the model sees](#what-the-model-sees)
@@ -83,6 +84,8 @@ ignored. A server has:
 | `tool_timeouts` | map of exact tool name to `timeout_s` for that tool |
 | `allow`, `deny` | policy lists of tool names or globs |
 | `pin` | reserved for v2; accepted and ignored |
+| `auth` | http only. `"oauth"`: the gateway logs in with OAuth, see [OAuth servers](#oauth-servers). Not together with an `Authorization` header |
+| `oauth` | http only, needs `"auth": "oauth"`: `scopes` (list), `client_id` (a client registered by hand), `redirect_uri` (loopback, with a port) |
 
 Profiles and `common` pick the servers a gateway process exposes, see [Profiles](#profiles). A profile may
 narrow the policy of a server with `overrides`.
@@ -337,6 +340,111 @@ Suggested Claude Code rules, next to the `policy` ones (the `deny` on reading an
 themselves, and their policies, can only be added by hand or by `import-claude`. Move them to `ask` if a
 model should not choose which of your configured servers it sees.
 
+## OAuth servers
+
+A server with `"auth": "oauth"` is reached with an OAuth 2.1 access token instead of a static header. This is how
+connectors that only offer OAuth (for example `https://mcp.miro.com`) can be used through the gateway.
+
+```json
+"miro": { "transport": "http", "url": "https://mcp.miro.com", "auth": "oauth",
+          "oauth": { "scopes": ["boards:read", "boards:write"] } }
+```
+
+`oauth` is optional. `scopes` are requested at login; without them the scope of the server's 401 challenge is used,
+then the `scopes_supported` of its metadata, then none. `client_id` names a client you registered by hand (a public
+client, no secret) and skips dynamic registration. `redirect_uri` replaces the default
+`http://localhost:47613/callback`; it must be `http://` with `localhost`, `127.0.0.1` or `[::1]`, an explicit port
+and no query. The `url` must be `https://`.
+
+> The gateway process does not use these tokens yet: a call to an OAuth server returns a gateway error saying the
+> server is not supported by the gateway in this build. The commands below work and store the tokens.
+
+### Adding and logging in
+
+```
+mcp-lazy-gateway server add miro --url https://mcp.miro.com --auth oauth [--scope S]... [--client-id ID] [--description TEXT] [--prod]
+mcp-lazy-gateway auth status [SERVER]
+mcp-lazy-gateway auth login SERVER
+mcp-lazy-gateway auth complete URL
+mcp-lazy-gateway auth logout SERVER [--forget-client]
+```
+
+- `server add` writes an http server entry to servers.json (flock, validation by the gateway's own loader, atomic
+  0600 write, a `server-add` audit record). It takes and prints no secrets, refuses an existing name and a `url`
+  with userinfo or a query, and adds **no `allow` list**, so every tool of the server is allowed: add one by editing
+  servers.json or with `policy deny` if you want less. After it, add the server to a profile or to `common`.
+- `auth status` prints one line per OAuth server: `logged in` (issuer host, time left, whether a refresh token is
+  stored), `expired` (refreshed on the next call), `login pending`, or `login required`. No network.
+- `auth login` finds the server's authorization server (RFC 9728 protected resource metadata, then RFC 8414 or
+  OpenID Connect metadata), registers a client (dynamic client registration, RFC 7591) and prints an authorization
+  URL on its own line, after a separate line `auth host: <host>` written by the gateway. Check that host before you
+  open the URL in a browser and approve.
+- The browser then goes to the redirect address, which does not load: no listener runs, that is expected. Copy the
+  full address from the address bar and run `auth complete '<that address>'` (`-` reads it from stdin). The
+  pasted address is never printed.
+- `auth logout` deletes the tokens and the pending login of a server (and with `--forget-client` the client
+  registration and the issuer pin) on this machine. The authorization server is **not** contacted.
+
+Everything works from chat as well: with Claude Code over `/remote-control`, your browser is on another device; the
+agent runs `auth login`, you open the URL there, approve, and paste the address back into the chat for the agent to
+pass to `auth complete`.
+
+Suggested Claude Code rules, in the style of the ones above (reading the status is harmless; the others change
+credentials or the server list and stay `ask`):
+
+```json
+{
+  "permissions": {
+    "allow": ["Bash(mcp-lazy-gateway auth status:*)"],
+    "ask": [
+      "Bash(mcp-lazy-gateway auth login:*)",
+      "Bash(mcp-lazy-gateway auth complete:*)",
+      "Bash(mcp-lazy-gateway auth logout:*)",
+      "Bash(mcp-lazy-gateway server add:*)",
+      "Bash(mcp-lazy-gateway * auth login *)",
+      "Bash(mcp-lazy-gateway * auth complete *)",
+      "Bash(mcp-lazy-gateway * auth logout *)",
+      "Bash(mcp-lazy-gateway * server add *)"
+    ]
+  }
+}
+```
+
+`common add` stays allowed in the rules above; `server add` is an `ask` verb, so a model cannot add a server
+without a prompt.
+
+### Files
+
+`<state dir>/oauth/<server>/` (directory 0700) holds `client.json` (the client registration and the issuer pin),
+`pending.json` (the login in progress: the PKCE verifier and `state`, single use, 10 minutes), `tokens.json` and
+an empty `lock` file used with `flock`. Every file is mode 0600 and written atomically; a file found with group or
+other permissions is fixed back to 0600. The CLI and the gateway must use the same `--state-dir`. These files are
+the only copy of the tokens. The protection is the file mode and the scrubbing, not a permission rule; if you want
+the model's Read tool kept away from them, `"deny": ["Read(~/.local/state/mcp-lazy-gateway/oauth/**)"]` does it,
+but such a rule also blocks `Bash` reads of those paths and does not stop a command that does not name them. No
+deny rule is required.
+
+### Rules the client enforces
+
+- **https only** for the MCP url, the metadata, the authorization, token and registration endpoints. IP literals that
+  are loopback, private, link-local or unique-local are refused for the metadata and endpoints.
+- **The resource must match.** The protected resource metadata must name the configured url as its `resource`
+  (RFC 9728 3.3): same scheme, host, port, path (one trailing `/` ignored) and query. A resource that is only a
+  prefix, or a different one, is refused. The `resource` sent in the requests (RFC 8707) is the metadata's string.
+- **PKCE S256 is required**; an authorization server that does not offer it is refused. The `state` is checked, and
+  so is `iss` (RFC 9207): required when the server says it sends it, and checked whenever it is present.
+- **The issuer is pinned** by the first completed login. A login that finds another issuer is only possible with
+  `auth login` (it prints a `WARNING` and completing it moves the pin); nothing else ever changes the pin. Tokens
+  are never sent to a url other than the one they were issued for.
+- **Single use.** A pending login is deleted the moment `auth complete` matches its `state`, whatever follows, and
+  a login that nobody completes expires after 10 minutes. Starting a new login replaces the pending one.
+- A token endpoint error shows only the `error` and a truncated, scrubbed `error_description`; response bodies go
+  nowhere else.
+- **"no OAuth discovery"** means the server answered 401 but publishes no OAuth metadata at all (the claude.ai
+  connector for Docs is one): it does not support MCP OAuth, keep a direct connection for it.
+- Token client authentication follows what the authorization server offers: `none` if listed, else
+  `client_secret_post`, else `client_secret_basic`. A static `client_id` is always a public client.
+
 ## The four tools
 
 | tool | arguments | what it does |
@@ -431,6 +539,9 @@ re-initializes the session and sends it once more.
 Parity with a direct MCP connection: a client that talks to a child directly does not show the model the
 headers it sends, and neither does the gateway.
 
+- OAuth access and refresh tokens, a registered `client_secret` and the authorization code of a pasted address are
+  scrubbed like the values below, and are never printed by the `auth` commands. The authorization URL is shown on
+  purpose: its `client_id`, `state` and `code_challenge` are not secrets.
 - Known secret values from the config are scrubbed from **text the gateway wrote**: gateway errors, `mcp_servers`,
   gateway fields of `mcp_tools`, `mcp_log` output, the audit file, the profile log and import-claude output.
   Known values are static header values, header-command outputs (current and previous) and the url query, also in
@@ -472,6 +583,9 @@ is `genesis` (profile, config hash, version, pid, and how the profile was select
 - `policy-edit`: written by the [policy command](#the-policy-command) to a file of its own, whose genesis has
   `"source": "cli"` and `profile: null`.
 - `profile-edit`: written the same way by the [profile and common commands](#the-profile-and-common-commands).
+- `login-start`, `login-complete`, `logout` and `server-add`: written by the [auth and server add commands](#oauth-servers)
+  to files of their own (`"source": "cli"`), and `login-start` / `refresh-failure` by a gateway. They never carry
+  tokens, codes, verifiers, states or client secrets.
 
 Call records carry server, PROD flag, profile, tool, argument key names and serialized size, never values.
 
@@ -542,7 +656,10 @@ Reads three places, in increasing precedence: top-level `mcpServers` of the Clau
 ## Known limits
 
 - **Legacy SSE is not supported**: the SDK used (rmcp) has no SSE client.
-- No OAuth: static headers or header commands only.
+- OAuth is for http servers (`"auth": "oauth"`); the other servers use static headers or header commands. Limits of
+  the OAuth client: no token revocation on `auth logout` (the tokens are only deleted locally); no step-up of
+  scopes (a 403 `insufficient_scope` means: edit `oauth.scopes` and log in again); no Client ID Metadata
+  Documents; a static `client_id` is a public client only; tokens are plain files (mode 0600), with no keychain.
 - After an HTTP 404 that makes the SDK transparently re-initialize a session, the gateway cannot see it: the
   cached tool list and child instructions refresh only on `list_changed`, `refresh=true` or a reconnect.
 - Progress notifications of a child are forwarded as they arrive; their order is not guaranteed.
@@ -562,6 +679,10 @@ Defended against:
 3. A call executed twice: a sent call is never resent.
 4. Mix-ups between servers or tenants: policy and slots are per server name of the active profile, and every
    result and error names its server.
+
+5. A forged or mixed-up OAuth login: see [OAuth servers](#oauth-servers) (the operator sees the authorization host
+   before opening the URL; the code in the pasted address is useless without the PKCE verifier, which never leaves
+   `pending.json`; the agent sees the code once and it is single use).
 
 Not defended: a local attacker on your machine, or anyone who can read your config or state directory. The checks
 on file ownership and mode are cheap hygiene, not a boundary. A child server you allow is trusted to do what its

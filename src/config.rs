@@ -159,6 +159,35 @@ pub struct ServerConfig {
     /// Reserved for v2 (pinned tools); accepted and ignored.
     #[serde(default)]
     pub pin: Option<serde_json::Value>,
+    /// How the gateway authenticates to an http server. Only `oauth` exists.
+    #[serde(default)]
+    pub auth: Option<AuthKind>,
+    /// OAuth options; only valid with `"auth": "oauth"`.
+    #[serde(default)]
+    pub oauth: Option<OAuthOptions>,
+}
+
+/// The value of `servers.<name>.auth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthKind {
+    Oauth,
+}
+
+/// `servers.<name>.oauth`: optional overrides for the OAuth client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthOptions {
+    /// Scopes to request; the first of this list, the 401 challenge and the server's
+    /// metadata that exists is used.
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    /// A client id registered by hand (a public client), instead of dynamic registration.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// The loopback redirect URI to register and use (default `http://localhost:47613/callback`).
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
 }
 
 /// Per-server policy override of a profile. It can only narrow the server policy.
@@ -349,7 +378,96 @@ fn validate_server(name: &str, s: &ServerConfig) -> Result<(), String> {
     if s.timeout_s == Some(0) || s.tool_timeouts.values().any(|t| *t == 0) {
         return Err("timeouts must be positive".into());
     }
-    Ok(())
+    validate_auth(s)
+}
+
+/// True for `127.0.0.0/8` and `::1` written as an IP literal (`[::1]` with brackets).
+fn is_loopback_literal(host: &str) -> bool {
+    match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok_and(|a| a.is_loopback()),
+        None => host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback()),
+    }
+}
+
+const OAUTH_URL_MSG: &str = "with \"auth\": \"oauth\" the url must be https:// \
+     (http:// only for a loopback IP literal)";
+const OAUTH_SCOPE_MSG: &str = "oauth.scopes entries must be 1 to 128 printable ASCII \
+     characters without space, quote or backslash";
+const OAUTH_REDIRECT_MSG: &str = "oauth.redirect_uri must be http://localhost:<port>/<path>, \
+     http://127.0.0.1:<port>/<path> or http://[::1]:<port>/<path>, without query or fragment";
+
+fn scope_char_ok(b: u8) -> bool {
+    b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b)
+}
+
+fn validate_auth(s: &ServerConfig) -> Result<(), String> {
+    if s.auth.is_none() && s.oauth.is_none() {
+        return Ok(());
+    }
+    if s.transport != Transport::Http {
+        return Err("auth and oauth are only valid for transport http".into());
+    }
+    if s.auth.is_none() {
+        return Err("oauth options need \"auth\": \"oauth\"".into());
+    }
+    let url = s.url.as_deref().unwrap_or("");
+    let loopback_http =
+        url.starts_with("http://") && url_host(url).is_some_and(is_loopback_literal);
+    if !url.starts_with("https://") && !loopback_http {
+        return Err(OAUTH_URL_MSG.into());
+    }
+    if s.headers
+        .keys()
+        .any(|h| h.eq_ignore_ascii_case("authorization"))
+    {
+        return Err("header Authorization conflicts with \"auth\": \"oauth\"".into());
+    }
+    let Some(opts) = &s.oauth else {
+        return Ok(());
+    };
+    if let Some(scopes) = &opts.scopes {
+        if scopes.is_empty() {
+            return Err("oauth.scopes must not be empty; omit it instead".into());
+        }
+        for sc in scopes {
+            if !(1..=128).contains(&sc.len()) || !sc.bytes().all(scope_char_ok) {
+                return Err(OAUTH_SCOPE_MSG.into());
+            }
+        }
+    }
+    if let Some(id) = &opts.client_id {
+        if id.is_empty() || id.len() > 256 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("oauth.client_id must be 1 to 256 visible ASCII characters".into());
+        }
+    }
+    match &opts.redirect_uri {
+        Some(r) if !redirect_uri_ok(r) => Err(OAUTH_REDIRECT_MSG.into()),
+        _ => Ok(()),
+    }
+}
+
+/// `http://` + `localhost` | `127.0.0.1` | `[::1]` + an explicit port, no query or fragment.
+fn redirect_uri_ok(r: &str) -> bool {
+    let Some(rest) = r.strip_prefix("http://") else {
+        return false;
+    };
+    if r.contains(['?', '#', '@']) {
+        return false;
+    }
+    let auth = &rest[..rest.find('/').unwrap_or(rest.len())];
+    let split = match auth.strip_prefix('[') {
+        Some(_) => auth.find(']').and_then(|i| {
+            let port = auth[i + 1..].strip_prefix(':')?;
+            Some((&auth[..=i], port))
+        }),
+        None => auth.split_once(':'),
+    };
+    let Some((host, port)) = split else {
+        return false;
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
 }
 
 /// Resolve `.` and `..` and drop repeated separators without touching the filesystem.
@@ -1043,5 +1161,72 @@ mod tests {
         assert_eq!(r.snapshot().profile.as_deref(), Some("p"));
 
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    fn oauth_err(entry: &str) -> String {
+        let text = format!(r#"{{"servers":{{"s":{entry}}}}}"#);
+        parse_config(&text, "t").unwrap_err().to_string()
+    }
+
+    #[test]
+    fn oauth_config_rules() {
+        let ok = r#"{"servers":{"miro":{"transport":"http","url":"https://mcp.miro.com","auth":"oauth",
+            "oauth":{"scopes":["boards:read","boards:write"],"client_id":"abc",
+            "redirect_uri":"http://localhost:47613/callback"}}}}"#;
+        let cfg = parse_config(ok, "t").unwrap();
+        assert_eq!(cfg.servers["miro"].auth, Some(AuthKind::Oauth));
+        let ok_loop = r#"{"servers":{"s":{"transport":"http","auth":"oauth",
+            "url":"http://127.0.0.1:9/mcp"}}}"#;
+        assert!(parse_config(ok_loop, "t").is_ok());
+
+        let e = oauth_err(r#"{"transport":"stdio","command":"c","auth":"oauth"}"#);
+        assert!(e.contains("only valid for transport http"), "{e}");
+        let e = oauth_err(r#"{"transport":"http","url":"https://h/m","oauth":{}}"#);
+        assert!(e.contains("need"), "{e}");
+        let e = oauth_err(
+            r#"{"transport":"http","url":"https://h/m","auth":"oauth",
+            "headers":{"authorization":"x"}}"#,
+        );
+        assert!(e.contains("conflicts"), "{e}");
+        for url in ["http://example.com/m", "http://localhost/m"] {
+            let e = oauth_err(&format!(
+                r#"{{"transport":"http","url":"{url}","auth":"oauth"}}"#
+            ));
+            assert!(e.contains("https://"), "{e}");
+        }
+        for oauth in [
+            r#"{"scopes":[]}"#,
+            r#"{"scopes":["a b"]}"#,
+            r#"{"scopes":["a\"b"]}"#,
+            r#"{"client_id":""}"#,
+            r#"{"client_id":"a b"}"#,
+            r#"{"redirect_uri":"http://localhost/callback"}"#,
+            r#"{"redirect_uri":"https://localhost:1/callback"}"#,
+            r#"{"redirect_uri":"http://example.com:1/callback"}"#,
+            r#"{"redirect_uri":"http://localhost:1/callback?x=1"}"#,
+            r#"{"redirect_uri":"http://[::1]/callback"}"#,
+        ] {
+            let e = oauth_err(&format!(
+                r#"{{"transport":"http","url":"https://h/m","auth":"oauth","oauth":{oauth}}}"#
+            ));
+            assert!(e.contains("oauth."), "{oauth}: {e}");
+        }
+        let v6 = r#"{"servers":{"s":{"transport":"http","url":"https://h/m","auth":"oauth",
+            "oauth":{"redirect_uri":"http://[::1]:5/cb"}}}}"#;
+        assert!(parse_config(v6, "t").is_ok());
+    }
+
+    #[test]
+    fn conn_spec_differs_with_oauth_options() {
+        use crate::child::ConnSpec;
+        let a = r#"{"servers":{"s":{"transport":"http","url":"https://h/m","auth":"oauth",
+            "oauth":{"scopes":["a"]}}}}"#;
+        let b = a.replace("\"a\"", "\"b\"");
+        let ca = parse_config(a, "t").unwrap();
+        let cb = parse_config(&b, "t").unwrap();
+        assert_ne!(
+            ConnSpec::from_config(&ca.servers["s"]),
+            ConnSpec::from_config(&cb.servers["s"])
+        );
     }
 }

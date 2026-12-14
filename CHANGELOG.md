@@ -7,6 +7,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- OAuth 2.1 client for http servers (`"auth": "oauth"`, optional `oauth.scopes`, `oauth.client_id`,
+  `oauth.redirect_uri`): protected resource and authorization server discovery (RFC 9728, RFC 8414 or OpenID
+  Connect), dynamic client registration, PKCE S256, the RFC 8707 `resource` (a different `resource` in the
+  metadata is refused), RFC 9207 `iss` checks, an issuer pin, https-only endpoints, single-use pending logins, and
+  tokens in 0600 files under `<state dir>/oauth/<server>/` guarded by a `flock`. Secrets are scrubbed and never
+  printed. The gateway does not use the tokens yet: a call to an OAuth server returns a gateway error.
+- `auth status|login|complete|logout`: log in from the command line or from chat (open the printed URL, paste the
+  address the browser ends on into `auth complete`). `auth login` prints the authorization host on its own line.
+- `server add NAME --url URL [--auth oauth] [--scope S]... [--client-id ID] [--description T] [--prod]`: add an http
+  server to servers.json (takes and prints no secrets, no `allow` list).
+- Audit record kinds `login-start`, `login-complete`, `refresh-failure`, `logout` and `server-add`.
+
 ### Changed
 
 - README: the suggested Claude Code `allow` rules no longer include the `Bash(mcp-lazy-gateway * <subcommand> *)`
