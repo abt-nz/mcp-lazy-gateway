@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### Added
 
 - OAuth 2.1 client for http servers (`"auth": "oauth"`, optional `oauth.scopes`, `oauth.client_id`,
