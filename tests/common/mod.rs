@@ -45,6 +45,7 @@ pub fn http(extra: &str) -> String {
 }
 
 pub mod fake_http;
+pub mod fake_oauth;
 
 use mcp_lazy_gateway::audit::RecordingAudit;
 use mcp_lazy_gateway::child::Knobs;

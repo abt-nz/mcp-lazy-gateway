@@ -22,6 +22,8 @@ pub enum Fault {
     Hang,
 }
 
+pub type TokenCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 #[derive(Default)]
 pub struct State {
     /// `tools/call` POSTs that reached the server (including faulted ones).
@@ -38,6 +40,17 @@ pub struct State {
     pub expect_auth: Mutex<Option<String>>,
     /// Authorization headers seen on `initialize` requests, in order.
     pub init_auth: Mutex<Vec<String>>,
+    /// Protected resource metadata: a GET of exactly this path answers 200 with this JSON.
+    /// Any other GET under `/.well-known/` answers 404.
+    pub prm: Mutex<Option<(String, Value)>>,
+    /// Added to every 401 and every 403 (except the `forbid_scope` one).
+    pub www_authenticate: Mutex<Option<String>>,
+    /// When set, a request whose Authorization is not `Bearer <t>` with `check(t)` gets 401.
+    pub token_check: Mutex<Option<TokenCheck>>,
+    /// Answer 403 `Bearer error="insufficient_scope", scope="extra"`.
+    pub forbid_scope: AtomicBool,
+    /// Every Authorization header (or "") of every POST, in order.
+    pub auth_seen: Mutex<Vec<String>>,
     next_session: AtomicUsize,
 }
 
@@ -86,6 +99,26 @@ impl FakeHttp {
         *self.state.expect_auth.lock().unwrap() = v.map(str::to_string);
     }
 
+    pub fn set_prm(&self, path: &str, doc: Value) {
+        *self.state.prm.lock().unwrap() = Some((path.to_string(), doc));
+    }
+
+    pub fn clear_prm(&self) {
+        *self.state.prm.lock().unwrap() = None;
+    }
+
+    pub fn set_www_authenticate(&self, v: Option<&str>) {
+        *self.state.www_authenticate.lock().unwrap() = v.map(str::to_string);
+    }
+
+    pub fn set_token_check(&self, f: Option<TokenCheck>) {
+        *self.state.token_check.lock().unwrap() = f;
+    }
+
+    pub fn auth_seen(&self) -> Vec<String> {
+        self.state.auth_seen.lock().unwrap().clone()
+    }
+
     pub fn received(&self) -> usize {
         self.state.received.load(Ordering::SeqCst)
     }
@@ -99,13 +132,15 @@ impl FakeHttp {
     }
 }
 
-struct Req {
-    method: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+pub struct Req {
+    pub method: String,
+    /// The request target without its query.
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
 }
 
-async fn read_request(sock: &mut TcpStream) -> Option<Req> {
+pub async fn read_request(sock: &mut TcpStream) -> Option<Req> {
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 4096];
     let head_end = loop {
@@ -120,7 +155,11 @@ async fn read_request(sock: &mut TcpStream) -> Option<Req> {
     };
     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
     let mut lines = head.lines();
-    let method = lines.next()?.split_whitespace().next()?.to_string();
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next().unwrap_or("/");
+    let path = target.split('?').next().unwrap_or("/").to_string();
     let mut headers = HashMap::new();
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
@@ -141,16 +180,25 @@ async fn read_request(sock: &mut TcpStream) -> Option<Req> {
     }
     Some(Req {
         method,
+        path,
         headers,
         body,
     })
 }
 
-async fn respond(sock: &mut TcpStream, status: u16, extra: &[(&str, String)], body: Option<Value>) {
+pub async fn respond(
+    sock: &mut TcpStream,
+    status: u16,
+    extra: &[(&str, String)],
+    body: Option<Value>,
+) {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         202 => "Accepted",
+        400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         500 => "Internal Server Error",
@@ -194,12 +242,30 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
     let Some(req) = read_request(&mut sock).await else {
         return;
     };
+    if req.method == "GET" {
+        let prm = state.prm.lock().unwrap().clone();
+        if let Some((p, doc)) = prm {
+            if req.path == p {
+                respond(&mut sock, 200, &[], Some(doc)).await;
+                return;
+            }
+        }
+        if req.path.starts_with("/.well-known/") {
+            respond(&mut sock, 404, &[], None).await;
+            return;
+        }
+    }
     if req.method != "POST" {
         let status = if req.method == "GET" { 405 } else { 200 };
         respond(&mut sock, status, &[], None).await;
         return;
     }
     let auth = req.headers.get("authorization").cloned();
+    state
+        .auth_seen
+        .lock()
+        .unwrap()
+        .push(auth.clone().unwrap_or_default());
     let expected = state.expect_auth.lock().unwrap().clone();
     let msg: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
     let method = msg
@@ -218,9 +284,48 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
     if let Some(exp) = expected {
         if auth.as_deref() != Some(exp.as_str()) {
             let body = json!(format!("unauthorized: got {}", auth.unwrap_or_default()));
-            respond(&mut sock, 401, &[], Some(body)).await;
+            let h: Vec<(&str, String)> = state
+                .www_authenticate
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|c| vec![("WWW-Authenticate", c)])
+                .unwrap_or_default();
+            respond(&mut sock, 401, &h, Some(body)).await;
             return;
         }
+    }
+    let challenge: Vec<(&str, String)> = state
+        .www_authenticate
+        .lock()
+        .unwrap()
+        .clone()
+        .map(|c| vec![("WWW-Authenticate", c)])
+        .unwrap_or_default();
+    let check = state.token_check.lock().unwrap().clone();
+    let bad_token = match (
+        check,
+        auth.as_deref().and_then(|a| a.strip_prefix("Bearer ")),
+    ) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(f), Some(t)) => !f(t),
+    };
+    let forbid = state.forbid_scope.load(Ordering::SeqCst);
+    if bad_token || forbid {
+        if method == "tools/call" {
+            state.received.fetch_add(1, Ordering::SeqCst);
+        }
+        if bad_token {
+            respond(&mut sock, 401, &challenge, None).await;
+        } else {
+            let h = [(
+                "WWW-Authenticate",
+                "Bearer error=\"insufficient_scope\", scope=\"extra\"".to_string(),
+            )];
+            respond(&mut sock, 403, &h, None).await;
+        }
+        return;
     }
     let id = msg.get("id").cloned();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
