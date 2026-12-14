@@ -488,7 +488,8 @@ deny rule is required.
 
 - **https only** for the MCP url, the metadata, the authorization, token and registration endpoints. IP literals that
   are not public unicast addresses are refused for the metadata and endpoints: loopback, private, link-local,
-  unspecified, `0.0.0.0/8`, CGNAT, `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4` (with the broadcast address),
+  unspecified, the "this network" block `0/8`, CGNAT, IETF protocol assignments `192.0.0/24`, benchmarking
+  `198.18/15`, reserved `240/4` (with the broadcast address),
   multicast, unique local, site-local `fec0::/10`, and the IPv6 forms that embed an IPv4 address (mapped,
   compatible, NAT64 `64:ff9b::/96` and 6to4 `2002::/16`, judged by the address inside; `64:ff9b:1::/48` is
   refused). DNS names are **not** resolved or checked (see Known limits).
