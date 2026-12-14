@@ -18,8 +18,8 @@ use mcp_lazy_gateway::scrub::Scrubber;
 use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::streamable_http_client::StreamableHttpClient;
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -393,7 +393,11 @@ async fn rejected_token_is_per_request(rig: &Rig, with_refresh_token: bool) {
     assert_eq!(srv.force_refresh(&rejected).await.unwrap(), t2);
     let want = usize::from(with_refresh_token);
     assert_eq!(rig.refresh_requests(), want, "no refresh for B's 401");
-    assert_eq!(rig.tokens().unwrap().access_token, t2, "the valid token stays");
+    assert_eq!(
+        rig.tokens().unwrap().access_token,
+        t2,
+        "the valid token stays"
+    );
     assert_eq!(srv.current_token().as_deref(), Some(t2.as_str()));
 }
 
