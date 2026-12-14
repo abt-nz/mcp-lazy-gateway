@@ -791,7 +791,8 @@ async fn t_s3_the_hint_gives_the_address_through_a_quoted_heredoc() {
     let o = fx.login_out().await;
     o.ok();
     assert!(
-        o.out.contains(" auth complete - <<'EOF'\n<that address>\nEOF\n"),
+        o.out
+            .contains(" auth complete - <<'EOF'\n<that address>\nEOF\n"),
         "{}",
         o.out
     );

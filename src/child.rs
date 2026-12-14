@@ -1125,7 +1125,7 @@ impl ChildSlot {
                     return Err(GwError::transport_not_sent(format!(
                         "tools/list failed: {}",
                         self.sanitize(&e.to_string())
-                    )))
+                    )));
                 }
                 Ok(Ok(r)) => r,
             };

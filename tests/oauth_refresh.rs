@@ -797,7 +797,10 @@ async fn t_s5_a_token_in_use_survives_a_flood_of_other_secrets() {
     for i in 0..3000 {
         sc.add_secret(&format!("flood-secret-{i:06}"));
     }
-    assert!(sc.scrub(&format!("x {a} y")).contains(&a), "evicted by the flood");
+    assert!(
+        sc.scrub(&format!("x {a} y")).contains(&a),
+        "evicted by the flood"
+    );
     // the next ensure_fresh registers the live token again
     assert_eq!(srv.ensure_fresh().await.unwrap(), a);
     assert!(!sc.scrub(&format!("x {a} y")).contains(&a));

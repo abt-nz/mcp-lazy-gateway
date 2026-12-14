@@ -361,8 +361,8 @@ connectors that only offer OAuth (for example `https://mcp.miro.com`) can be use
 `oauth` is optional. `scopes` are requested at login; without them the scope of the server's 401 challenge is used,
 then the `scopes_supported` of its metadata, then none. `client_id` names a client you registered by hand (a public
 client, no secret) and skips dynamic registration. `redirect_uri` replaces the default
-`http://localhost:47613/callback/<server>` (the path names the server; `http://127.0.0.1:47613/callback/<server>`
-is tried when the authorization server refuses `localhost`); it must be `http://` with `localhost`, the IPv4
+`http://localhost:47613/callback/<server>` (the path names the server; the same URL with the IPv4 loopback
+literal in place of `localhost` is tried when the authorization server refuses `localhost`); it must be `http://` with `localhost`, the IPv4
 loopback address or `[::1]`, an explicit port and no query, and is used exactly as configured. The `url` must be `https://` (or `http://` with a loopback IP literal) and have no query or fragment.
 
 ### Adding and logging in
