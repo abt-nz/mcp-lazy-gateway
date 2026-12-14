@@ -301,7 +301,7 @@ mod tests {
             .unwrap_err()
             .unwrap();
         assert!(m.starts_with("cannot reach 127.0.0.1"), "{m}");
-        let m = first_object(&client, &[busy.clone()])
+        let m = first_object(&client, std::slice::from_ref(&busy))
             .await
             .unwrap_err()
             .unwrap();

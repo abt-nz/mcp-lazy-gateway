@@ -572,7 +572,10 @@ fn t_u8_url_with_query_or_fragment_is_refused() {
         "http://127.0.0.1:8080/mcp?x=1",
     ] {
         let e = parse(oauth_server(json!({"url": url}))).unwrap_err();
-        assert!(e.contains("must not have a query or fragment"), "{url}: {e}");
+        assert!(
+            e.contains("must not have a query or fragment"),
+            "{url}: {e}"
+        );
         assert!(!e.contains("fake-1"), "{e}");
     }
     // without "auth": "oauth" a query stays allowed

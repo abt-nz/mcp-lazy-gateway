@@ -669,7 +669,10 @@ async fn t_r12_tokens_that_do_not_match_the_client_registration_are_not_refreshe
                 reason: LoginReason::ClientRejected,
                 detail,
                 ..
-            } => assert!(detail.contains("do not match the client registration"), "{detail}"),
+            } => assert!(
+                detail.contains("do not match the client registration"),
+                "{detail}"
+            ),
             _ => panic!("{case}: {err:?}"),
         }
         assert_eq!(rig.refresh_requests(), 0, "{case}: no request was sent");
