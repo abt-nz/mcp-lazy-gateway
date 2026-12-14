@@ -72,8 +72,9 @@ pub struct OAuthServer {
     audit: Arc<dyn AuditSink>,
     /// The access token in use; shared with the HTTP client of the transport.
     token: Arc<RwLock<Option<String>>>,
-    /// The token the transport sent last (written by the HTTP client).
-    sent: Arc<RwLock<Option<String>>>,
+    /// The token of the latest request the server answered with 401 (written by the HTTP
+    /// client).
+    rejected: Arc<RwLock<Option<String>>>,
     /// Serializes refreshes inside this process.
     refresh_mx: tokio::sync::Mutex<()>,
     /// 0 to 60 s, so that processes do not refresh in lock step.
@@ -98,7 +99,7 @@ impl OAuthServer {
             log,
             audit,
             token: Arc::new(RwLock::new(None)),
-            sent: Arc::new(RwLock::new(None)),
+            rejected: Arc::new(RwLock::new(None)),
             refresh_mx: tokio::sync::Mutex::new(()),
             jitter_s: pkce::jitter_s(),
         }
@@ -109,14 +110,17 @@ impl OAuthServer {
         self.token.clone()
     }
 
-    /// The cell the transport records the token of each request in.
-    pub fn sent_cell(&self) -> Arc<RwLock<Option<String>>> {
-        self.sent.clone()
+    /// The cell the transport records the token of a 401-answered request in.
+    pub fn rejected_cell(&self) -> Arc<RwLock<Option<String>>> {
+        self.rejected.clone()
     }
 
-    /// The access token the transport sent last, if any request went out.
-    pub fn last_sent_token(&self) -> Option<String> {
-        self.sent.read().unwrap_or_else(|e| e.into_inner()).clone()
+    /// The access token of the latest request the server answered with 401, if any.
+    pub fn last_rejected_token(&self) -> Option<String> {
+        self.rejected
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The access token currently in the cell.

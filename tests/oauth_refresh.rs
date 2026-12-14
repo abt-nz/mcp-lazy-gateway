@@ -11,14 +11,18 @@ use mcp_lazy_gateway::audit::{Event, RecordingAudit};
 use mcp_lazy_gateway::config;
 use mcp_lazy_gateway::log::ProfileLog;
 use mcp_lazy_gateway::oauth::store::{self, ClientRecord, Lock, Tokens};
+use mcp_lazy_gateway::oauth::transport::BearerClient;
 use mcp_lazy_gateway::oauth::urls::canon;
 use mcp_lazy_gateway::oauth::{AuthFailure, LoginOrigin, LoginReason, OAuthEnv, OAuthServer};
 use mcp_lazy_gateway::scrub::Scrubber;
+use rmcp::model::ClientJsonRpcMessage;
+use rmcp::transport::streamable_http_client::StreamableHttpClient;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const CLIENT_ID: &str = "fake-client-seed";
@@ -328,6 +332,81 @@ async fn t_r4_does_not_skip_when_the_stored_token_is_the_rejected_one() {
     let t = a.force_refresh(&t1).await.unwrap();
     assert_ne!(t, t1);
     assert_eq!(rig.refresh_requests(), 1);
+}
+
+/// One request through the transport's HTTP client; true when the server accepted it.
+async fn post_list(bearer: &BearerClient, url: &str) -> bool {
+    let v = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let msg: ClientJsonRpcMessage = serde_json::from_value(v).unwrap();
+    bearer
+        .post_message(Arc::from(url), msg, None, None, HashMap::new())
+        .await
+        .is_ok()
+}
+
+/// Calls A and B send T1 and are both answered 401; A's refresh replaces T1; call C then
+/// sends the new token. B's 401 was still for T1: it must not refresh again. T2 comes from
+/// A's refresh, or, without a refresh token, from another process.
+async fn rejected_token_is_per_request(rig: &Rig, with_refresh_token: bool) {
+    let (t1, _) = rig.fake.mint_pair(CLIENT_ID);
+    let refresh = rig.fake.mint_pair(CLIENT_ID).1;
+    let rt = with_refresh_token.then_some(refresh.as_str());
+    rig.seed_tokens(&t1, rt, Some(now() + 3600));
+    let (srv, _, _) = rig.server(300);
+    assert_eq!(srv.ensure_fresh().await.unwrap(), t1);
+    let good = Arc::new(Mutex::new(String::new()));
+    let g = good.clone();
+    rig.web
+        .set_token_check(Some(Arc::new(move |t: &str| *g.lock().unwrap() == t)));
+    let bearer = BearerClient::new(
+        reqwest::Client::new(),
+        srv.token_cell(),
+        srv.rejected_cell(),
+    );
+    rig.web.set_www_authenticate(Some("Bearer realm=\"fake\""));
+    let url = rig.web.url();
+    // A and B, both with T1
+    assert!(!post_list(&bearer, &url).await, "A is rejected");
+    assert!(!post_list(&bearer, &url).await, "B is rejected");
+    assert_eq!(srv.last_rejected_token().as_deref(), Some(t1.as_str()));
+    // A's 401 is answered: T2 is stored (by A's refresh, or by another process)
+    let t2 = if with_refresh_token {
+        srv.force_refresh(&srv.last_rejected_token().unwrap())
+            .await
+            .unwrap()
+    } else {
+        let (t2, _) = rig.fake.mint_pair(CLIENT_ID);
+        rig.seed_tokens(&t2, None, Some(now() + 3600));
+        srv.force_refresh(&t1).await.unwrap()
+    };
+    assert_ne!(t2, t1);
+    *good.lock().unwrap() = t2.clone();
+    // C goes out with T2 and is accepted
+    assert!(post_list(&bearer, &url).await, "C is accepted");
+    assert_eq!(
+        srv.last_rejected_token().as_deref(),
+        Some(t1.as_str()),
+        "C's token is not a rejected one"
+    );
+    // B's 401 is answered: it was for T1, which is not what is stored
+    let rejected = srv.last_rejected_token().unwrap();
+    assert_eq!(srv.force_refresh(&rejected).await.unwrap(), t2);
+    let want = usize::from(with_refresh_token);
+    assert_eq!(rig.refresh_requests(), want, "no refresh for B's 401");
+    assert_eq!(rig.tokens().unwrap().access_token, t2, "the valid token stays");
+    assert_eq!(srv.current_token().as_deref(), Some(t2.as_str()));
+}
+
+#[tokio::test]
+async fn t_r15_a_late_401_for_the_old_token_does_not_refresh_again() {
+    let rig = Rig::new().await;
+    rejected_token_is_per_request(&rig, true).await;
+}
+
+#[tokio::test]
+async fn t_r15_a_late_401_for_the_old_token_keeps_a_token_without_refresh_token() {
+    let rig = Rig::new().await;
+    rejected_token_is_per_request(&rig, false).await;
 }
 
 #[tokio::test]

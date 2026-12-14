@@ -361,7 +361,7 @@ enum ConnectFailure {
     Other(String),
 }
 
-fn looks_like_401(s: &str) -> bool {
+pub(crate) fn looks_like_401(s: &str) -> bool {
     s.contains("HTTP 401") || s.contains("401 Unauthorized") || s.contains("authorization required")
 }
 
@@ -911,8 +911,8 @@ impl ChildSlot {
                 self.sanitize(&first)
             ),
         );
-        // The token the 401 was for is the one the transport sent last.
-        let used = oauth.last_sent_token().unwrap_or_default();
+        // The token the 401 was for is the one the transport recorded as rejected.
+        let used = oauth.last_rejected_token().unwrap_or_default();
         if let Err(e) = oauth.force_refresh_detached(used).await {
             return Err(ConnectFailure::OAuth(Box::new(e)));
         }
@@ -1008,7 +1008,7 @@ impl ChildSlot {
         if let Some(oauth) = &self.oauth {
             // The bearer token is read from the shared cell on every request, so a refresh
             // never needs a new connection.
-            let bearer = BearerClient::new(client, oauth.token_cell(), oauth.sent_cell());
+            let bearer = BearerClient::new(client, oauth.token_cell(), oauth.rejected_cell());
             let transport = StreamableHttpClientTransport::with_client(bearer, config);
             return self.serve(transport, timeout).await;
         }
@@ -1167,7 +1167,7 @@ impl ChildSlot {
         let Some(oauth) = &self.oauth else {
             return GwError::transport_not_sent("tools/list was refused with 401");
         };
-        let rejected = oauth.last_sent_token().unwrap_or_default();
+        let rejected = oauth.last_rejected_token().unwrap_or_default();
         let refresh = oauth.force_refresh_detached(rejected);
         let e = match tokio::time::timeout(REFRESH_AFTER_REJECT, refresh).await {
             Ok(Ok(_)) => GwError::auth(
@@ -1316,9 +1316,12 @@ impl ChildSlot {
         }
         let refresh_failure = match &self.oauth {
             Some(oauth) => {
-                // The token the transport sent last; the one read before the call may have
-                // been replaced since.
-                let rejected = oauth.last_sent_token().or(token_used).unwrap_or_default();
+                // The token of the request the transport saw answered with 401; the one
+                // read before the call may have been replaced since.
+                let rejected = oauth
+                    .last_rejected_token()
+                    .or(token_used)
+                    .unwrap_or_default();
                 let refresh = oauth.force_refresh_detached(rejected);
                 match tokio::time::timeout(REFRESH_AFTER_REJECT, refresh).await {
                     Ok(Ok(_)) => None,
