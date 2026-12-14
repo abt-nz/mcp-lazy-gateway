@@ -14,7 +14,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Connect), dynamic client registration, PKCE S256, the RFC 8707 `resource` (a different `resource` in the
   metadata is refused), RFC 9207 `iss` checks, an issuer pin, https-only endpoints, single-use pending logins, and
   tokens in 0600 files under `<state dir>/oauth/<server>/` guarded by a `flock`. Secrets are scrubbed and never
-  printed. The gateway does not use the tokens yet: a call to an OAuth server returns a gateway error.
+  printed.
+- The gateway uses the OAuth tokens: the access token is refreshed ahead of its expiry under a lock shared by all
+  processes (a running connection picks the new token up without reconnecting), and a 401 at connect refreshes
+  the token and reconnects once.
+- `mcp_call` (and `mcp_tools` naming one server) on a server that needs a login returns an `auth` error with the
+  authorization URL, the `auth host:` line and the `auth complete` command (also in `_meta`), and reuses a pending
+  login with 3 minutes or more left. A changed issuer or url, or a failed discovery, gets no URL and points to
+  `auth login`.
+- `mcp_servers` shows `auth` (`null` or the OAuth state) per server.
+- Error class `auth` and the call outcome `auth-rejected`. Login-required replies, failed refreshes and 401/403
+  answers never count toward the circuit breaker.
 - `auth status|login|complete|logout`: log in from the command line or from chat (open the printed URL, paste the
   address the browser ends on into `auth complete`). `auth login` prints the authorization host on its own line.
 - `server add NAME --url URL [--auth oauth] [--scope S]... [--client-id ID] [--description T] [--prod]`: add an http
@@ -23,6 +33,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A 401 in the middle of a call on an OAuth server refreshes the token and reconnects on the next call, but the
+  call itself is never resent: it is reported as an `auth` error and audited as `auth-rejected`.
 - README: the suggested Claude Code `allow` rules no longer include the `Bash(mcp-lazy-gateway * <subcommand> *)`
   form, which Claude Code warns allows any option (`--state-dir`, `--config`); the `ask` rules keep both forms.
 

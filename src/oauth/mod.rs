@@ -16,6 +16,7 @@ pub mod http;
 pub mod pkce;
 pub mod register;
 pub mod store;
+pub mod transport;
 pub mod urls;
 
 use std::path::PathBuf;

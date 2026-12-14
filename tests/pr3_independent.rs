@@ -875,6 +875,7 @@ async fn registry_old_snapshot_call_does_not_retire_the_new_generation() {
         log: Arc::new(ProfileLog::discard(scrubber.clone())),
         scrubber,
         knobs: Knobs::default(),
+        audit: Arc::new(mcp_lazy_gateway::audit::NoopAudit),
     });
     let reg = Registry::new(deps);
     let snap = |url: &str, inode: u64| {

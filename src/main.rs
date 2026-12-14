@@ -481,6 +481,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    let hint_flags = authcli::hint_flags(cli.config.as_deref(), cli.state_dir.as_deref());
     let path = match cli.config {
         Some(p) => p,
         None => default_config_path()?,
@@ -535,8 +536,30 @@ async fn run(cli: Cli) -> Result<(), String> {
         snap.visible_server_names().len(),
         audit.path().display()
     );
+    // OAuth servers keep their files in the state dir; the hint flags make the commands the
+    // gateway prints work for this gateway's paths.
+    let insecure = insecure_loopback();
+    if insecure {
+        log.write(
+            "warn",
+            None,
+            &format!(
+                "{TEST_HTTP_LOOPBACK} is set; http to loopback IPs is accepted for OAuth \
+                 servers (tests only)"
+            ),
+        );
+    }
+    let knobs = Knobs {
+        oauth: OAuthEnv {
+            state_dir: Some(state_dir.clone()),
+            insecure_loopback: insecure,
+            hint_flags,
+            ..OAuthEnv::default()
+        },
+        ..Knobs::default()
+    };
     // Startup touches no network: children connect lazily on first use.
-    let gateway = Gateway::new(reloader, log, scrubber, Knobs::default(), audit);
+    let gateway = Gateway::new(reloader, log, scrubber, knobs, audit);
 
     let sweeper = {
         let gw = gateway.clone();

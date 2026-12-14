@@ -69,6 +69,9 @@ pub enum Outcome {
     Cancelled,
     /// Gateway shutdown (stdin EOF) while the call was in flight.
     Aborted,
+    /// The server answered the call with 401 (or 403 insufficient scope). The gateway did
+    /// not resend it; the server rejected it before running it.
+    AuthRejected(String),
 }
 
 impl Outcome {
@@ -83,6 +86,7 @@ impl Outcome {
             Outcome::Timeout => ("timeout", None),
             Outcome::Cancelled => ("cancelled", None),
             Outcome::Aborted => ("aborted", None),
+            Outcome::AuthRejected(m) => ("auth-rejected", Some(m.clone())),
         }
     }
 }
@@ -739,5 +743,9 @@ mod tests {
         assert_eq!(Outcome::Timeout.parts().0, "timeout");
         assert_eq!(Outcome::Cancelled.parts().0, "cancelled");
         assert_eq!(Outcome::Aborted.parts().0, "aborted");
+        assert_eq!(
+            Outcome::AuthRejected("x".into()).parts(),
+            ("auth-rejected", Some("x".to_string()))
+        );
     }
 }

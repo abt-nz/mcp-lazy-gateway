@@ -343,6 +343,33 @@ impl OAuthServer {
         })
     }
 
+    /// A pending login that can be handed out again: not expired, with at least
+    /// `min_left_s` seconds left, for the configured url, and not one that moves the issuer
+    /// pin. Reads the file without the lock (it is replaced atomically).
+    pub fn reusable_login(&self, min_left_s: i64) -> Option<LoginInfo> {
+        let dir = self.dir().ok()?;
+        let p = self
+            .read::<PendingLogin>(&dir.join(store::PENDING_FILE))
+            .ok()??;
+        let now = store::now_s();
+        let canon = urls::canon(&self.url).ok()?;
+        if p.issuer_changed || p.resource_canon != canon || now + min_left_s > p.expires_at {
+            return None;
+        }
+        Some(LoginInfo {
+            auth_host: urls::host_label_of(&p.auth_url),
+            server_host: urls::host_label_of(&self.url),
+            expires_in_s: u64::try_from(p.expires_at - now).unwrap_or(0),
+            redirect_uri: p.redirect_uri,
+            issuer: p.issuer,
+            registration: "reused".to_string(),
+            issuer_changed: false,
+            old_issuer_host: None,
+            replaced_pending: false,
+            auth_url: p.auth_url,
+        })
+    }
+
     // ----- refresh -----------------------------------------------------------------
 
     /// A valid access token: the stored one, refreshed first when it is about to expire.

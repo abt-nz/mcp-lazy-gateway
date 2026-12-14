@@ -33,6 +33,7 @@ fn registry() -> Registry {
         log: Arc::new(ProfileLog::discard(scrubber.clone())),
         scrubber,
         knobs: Knobs::default(),
+        audit: Arc::new(mcp_lazy_gateway::audit::NoopAudit),
     }))
 }
 

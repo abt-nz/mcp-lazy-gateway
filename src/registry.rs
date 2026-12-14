@@ -156,6 +156,7 @@ mod tests {
             log: Arc::new(ProfileLog::discard(scrubber.clone())),
             scrubber,
             knobs: Knobs::default(),
+            audit: Arc::new(crate::audit::NoopAudit),
         });
         Registry::new(deps)
     }

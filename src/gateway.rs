@@ -16,9 +16,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::audit::{AuditSink, CallRecord, Outcome, ReloadRecord};
-use crate::child::{CancelFuture, ChildSlot, Deps, Knobs, ProgressMsg, SendOutcome};
+use crate::child::{CancelFuture, ChildSlot, Deps, Knobs, LoginStart, ProgressMsg, SendOutcome};
 use crate::config::{self, Reload, Reloader, ServerConfig, Snapshot, Transport};
-use crate::error::{cap_chars, ErrClass, GwError};
+use crate::error::{cap_chars, AuthHint, GwError};
 use crate::log::ProfileLog;
 use crate::logview;
 use crate::registry::Registry;
@@ -144,6 +144,7 @@ impl Gateway {
             scrubber,
             log,
             knobs,
+            audit: audit.clone(),
         });
         let (shutdown_tx, _rx) = watch::channel(false);
         let gw = Arc::new(Self {
@@ -294,11 +295,54 @@ impl Gateway {
     }
 
     fn gw_error_reply(&self, server: &str, cfg: Option<&ServerConfig>, e: &GwError) -> Value {
-        let class = match e.class {
-            ErrClass::Gateway => "gateway",
-            ErrClass::Transport => "transport",
-        };
-        self.error_reply(server, cfg, class, &e.message)
+        let mut reply = self.error_reply(server, cfg, e.class.as_str(), &e.message);
+        if let Some(hint) = &e.auth {
+            self.add_auth_hint(&mut reply, hint);
+        }
+        reply
+    }
+
+    /// Add what the operator needs for a login to an `auth` error reply: the text lines
+    /// (auth host, how to complete, the authorization URL) and `_meta.auth`. The URL is
+    /// written by the gateway and shown on purpose: `client_id` and `state` are no secrets.
+    fn add_auth_hint(&self, reply: &mut Value, hint: &AuthHint) {
+        let info = hint.info.as_ref();
+        if let Some(i) = info {
+            let host_note = if i.auth_host == i.server_host {
+                String::new()
+            } else {
+                format!(" (the server is {})", i.server_host)
+            };
+            let extra = format!(
+                "\nauth host: {}{host_note}\n\
+                 Ask the user to open the URL below in a browser and approve. The browser then \
+                 goes to {} which does not load (expected). The user copies that full address; \
+                 then run: {}\n\
+                 The login request works once and expires in {} minutes.\n\
+                 authorization URL: {}",
+                i.auth_host,
+                i.redirect_uri,
+                hint.complete_command,
+                i.expires_in_s.div_ceil(60),
+                i.auth_url
+            );
+            let text = reply["content"][0]["text"]
+                .as_str()
+                .map(|t| format!("{t}{extra}"));
+            if let Some(text) = text {
+                reply["content"][0]["text"] = Value::String(text);
+            }
+        }
+        reply["_meta"][META_KEY]["auth"] = json!({
+            "state": hint.state,
+            "reason": hint.reason,
+            "authHost": info.map(|i| i.auth_host.as_str()),
+            "serverHost": info.map(|i| i.server_host.as_str()),
+            "authorizationUrl": info.map(|i| i.auth_url.as_str()),
+            "expiresInS": info.map(|i| i.expires_in_s),
+            "completeCommand": hint.complete_command,
+            "loginCommand": hint.login_command,
+        });
     }
 
     fn label(&self, server: &str, cfg: &ServerConfig, nonce: &str, note: &str) -> (String, Value) {
@@ -371,10 +415,26 @@ impl Gateway {
                         .unwrap_or(Value::Null),
                 ),
             };
+            let auth = match cfg.auth {
+                Some(config::AuthKind::Oauth) => {
+                    // Files only: no network, no lock.
+                    let st = crate::oauth::status(&self.deps.knobs.oauth, name, cfg);
+                    json!({
+                        "type": "oauth",
+                        "state": st.state,
+                        "reason": st.reason,
+                        "expiresInS": st.expires_in_s,
+                        "refreshToken": st.refresh,
+                        "authHost": st.auth_host.or(st.issuer_host).map(|h| self.sc(&h)),
+                    })
+                }
+                None => Value::Null,
+            };
             list.push(json!({
                 "name": name,
                 "description": self.sc(&Self::desc_of(Some(cfg))),
                 "prod": cfg.prod,
+                "auth": auth,
                 "transport": transport,
                 "host": host,
                 "command": command,
@@ -437,9 +497,15 @@ impl Gateway {
                     self.deps.knobs.connect_timeout
                 };
                 let n = name.clone();
+                // Only a call naming one server may start a login.
+                let login = if single {
+                    LoginStart::Allow
+                } else {
+                    LoginStart::ReportOnly
+                };
                 set.spawn(async move {
                     let _guard = guard;
-                    (n, slot.refresh_tools(timeout).await)
+                    (n, slot.refresh_tools(timeout, login).await)
                 });
             } else if let Some(t) = cached {
                 results.insert(name.clone(), Some(Ok(t)));
@@ -787,7 +853,7 @@ impl Gateway {
             _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
             r = tokio::time::timeout_at(
                 deadline,
-                slot.ensure_connected(self.deps.knobs.connect_timeout),
+                slot.ensure_connected(self.deps.knobs.connect_timeout, LoginStart::Allow),
             ) => r,
         } {
             Err(_) => {
@@ -942,6 +1008,42 @@ impl Gateway {
                     "cancelled by the caller; a cancellation was sent to the child; the outcome is unknown, it may have executed",
                 ),
             ),
+            SendOutcome::AuthRejected {
+                detail,
+                scope,
+                refresh_failure,
+            } => {
+                let outcome = Outcome::AuthRejected(cap_chars(&self.sc(&detail), 300));
+                let rejected = "the server refused this call with 401 (auth); the gateway did \
+                                not resend it.";
+                let e = match (scope, refresh_failure) {
+                    (true, _) => GwError::auth(
+                        format!(
+                            "the server refused this call: insufficient scope (HTTP 403); the \
+                             gateway did not resend it. Add the scope to \
+                             servers.{server}.oauth.scopes and log in again with: \
+                             mcp-lazy-gateway{} auth login {server}",
+                            self.deps.knobs.oauth.hint_flags
+                        ),
+                        None,
+                    ),
+                    (false, None) => GwError::auth(
+                        format!(
+                            "{rejected} The token was refreshed; the next call reconnects. \
+                             Repeat the call only if it is safe."
+                        ),
+                        None,
+                    ),
+                    (false, Some(f)) => {
+                        let e = slot.login_error(*f).await;
+                        GwError {
+                            message: format!("{rejected} {}", e.message),
+                            ..e
+                        }
+                    }
+                };
+                (outcome, self.gw_error_reply(server, Some(cfg), &e))
+            }
             SendOutcome::Aborted => (
                 Outcome::Aborted,
                 self.error_reply(

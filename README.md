@@ -364,9 +364,6 @@ client, no secret) and skips dynamic registration. `redirect_uri` replaces the d
 `http://localhost:47613/callback`; it must be `http://` with `localhost`, the IPv4 loopback address or `[::1]`, an explicit port
 and no query. The `url` must be `https://` (or `http://` with a loopback IP literal) and have no query or fragment.
 
-> The gateway process does not use these tokens yet: a call to an OAuth server returns a gateway error saying the
-> server is not supported by the gateway in this build. The commands below work and store the tokens.
-
 ### Adding and logging in
 
 ```
@@ -394,8 +391,8 @@ mcp-lazy-gateway auth logout SERVER [--forget-client]
   registration and the issuer pin) on this machine. The authorization server is **not** contacted.
 
 Everything works from chat as well: with Claude Code over `/remote-control`, your browser is on another device; the
-agent runs `auth login`, you open the URL there, approve, and paste the address back into the chat for the agent to
-pass to `auth complete`.
+agent runs `auth login` (or just calls the server, see [In the gateway](#in-the-gateway)), you open the URL there,
+approve, and paste the address back into the chat for the agent to pass to `auth complete`.
 
 Suggested Claude Code rules, in the style of the ones above (reading the status is harmless; the others change
 credentials or the server list and stay `ask`):
@@ -420,6 +417,45 @@ credentials or the server list and stay `ask`):
 
 `common add` stays allowed in the rules above; `server add` is an `ask` verb, so a model cannot add a server
 without a prompt.
+
+### In the gateway
+
+The gateway reads the same files as the commands above (give it the same `--state-dir`), so a login made with
+`auth complete` is used by running gateways on their next call, with no restart.
+
+- **Refresh.** Before every connect and every `mcp_call` the gateway makes sure the stored access token is usable.
+  It is refreshed ahead of its expiry (120 s plus up to 60 s of random jitter, and never more than half of the
+  token's lifetime), under a lock shared by all gateway processes and the CLI, so that two processes do not refresh
+  one rotating refresh token twice: the second one finds the token the first stored and uses it. The new token
+  reaches connections that are already open; calls running on them are not touched. A refresh that fails
+  temporarily (network, 5xx) keeps using a token that is still valid.
+- **Login required.** When there are no tokens, the refresh token was rejected, or the access token expired
+  without a refresh token, nothing is sent to the server. `mcp_call`, and `mcp_tools` naming one server, answer
+  with an error of class `auth` that starts the login itself: the text has an `auth host:` line, the
+  authorization URL and the exact `auth complete` command, and `_meta["mcp-lazy-gateway"].auth` has the same as
+  fields (`state`, `reason`, `authHost`, `serverHost`, `authorizationUrl`, `expiresInS`, `completeCommand`,
+  `loginCommand`). Ask the user to open the URL and to paste back the address the browser ends on, then run
+  `auth complete` with it. A pending login with at least 3 minutes left is handed out again instead of starting a
+  new one, so repeated calls show the same URL. The gateway never completes a login and never moves the issuer
+  pin: when the authorization server differs from the pinned one, when the configured `url` is not the one the
+  tokens belong to, or when discovery or registration fails, the reply has **no URL** and tells the operator to run
+  `auth login` (which prints the `WARNING` for a changed issuer). `mcp_servers` and `mcp_tools` without `server`
+  never start a login; they report that one is needed.
+- **401 at connect.** The token is refreshed and the connection is tried once more. A second 401 is reported as
+  "the server rejected a freshly refreshed token" (error class `auth`, no URL): check the account and
+  `oauth.scopes`, then run `auth login`.
+- **401 in the middle of a call.** The server did not run that call, but the gateway still **never sends it
+  again**: it refreshes the token, marks the connection as stale (the next call reconnects) and returns an error
+  of class `auth` saying the call was refused with 401 and not resent; the audit record of the call ends
+  `auth-rejected`. Repeat the call only if it is safe. If the refresh fails with `invalid_grant`, the reply is the
+  login-required one above.
+- **403 `insufficient_scope`** is reported as an `auth` error. The client does not step up scopes: add the scope
+  to `oauth.scopes` and log in again.
+- Login-required replies, failed refreshes and 401/403 answers are **not** connect failures: they never count
+  toward the circuit breaker.
+- `mcp_servers` has an `auth` field per server: `null`, or `{"type": "oauth", "state": "logged-in" | "expired" |
+  "login-required" | "login-pending", "reason", "expiresInS", "refreshToken", "authHost"}`, read from the files
+  without any network access.
 
 ### Files
 
@@ -457,7 +493,7 @@ deny rule is required.
 
 | tool | arguments | what it does |
 | --- | --- | --- |
-| `mcp_servers` | none | The children of the active profile: name, description, PROD flag, state (`connected`, `error: ...`, `not yet connected`) and the child's own instructions (capped); plus `profile`, `selectedBy` and `matchedProject`. Never connects. |
+| `mcp_servers` | none | The children of the active profile: name, description, PROD flag, `auth` (`null`, or the OAuth state of the server), state (`connected`, `error: ...`, `not yet connected`) and the child's own instructions (capped); plus `profile`, `selectedBy` and `matchedProject`. Never connects. |
 | `mcp_tools` | `server?`, `names?`, `query?`, `refresh?` | Tool names and short descriptions of the tools the policy allows, plus a count of hidden ones. Full schemas (`inputSchema`, `outputSchema`, `annotations` unmodified) only for tools listed in `names` (no cap on the number). `query`: words that must all appear in name or description. Without `server`, children whose tool list is not cached yet are reported as "not checked"; `refresh=true` connects to all of them in parallel (about 10 s each, partial results), re-reads the lists and does not bypass an open circuit breaker. Same-named tools on several servers are shown as one row listing the servers. Paginated child lists are followed. |
 | `mcp_call` | `server`, `tool`, `args?` | Runs a tool. Policy is checked first, arguments are validated against the child's `inputSchema` (a JSON Schema subset, no `$ref`; a schema that cannot be used is skipped and the label says so), then the call is sent. |
 | `mcp_log` | `kind?`, `server?`, `lines?`, `query?`, `since?` | Read-only view of the profile log or the audit feed, see [mcp_log](#mcp_log). |
@@ -520,9 +556,11 @@ never extended by progress.
   `{"gateway": {"label": <the same label>, "meta": {...}}, "result": <the child's structuredContent, unmodified>}`.
   Claude Code shows the model only `structuredContent` when it is present, so the label has to travel inside it.
   `mcp_call` declares no `outputSchema`, so this wrapping breaks no schema.
-- Every gateway error carries the server name and description. Errors are of two classes: `gateway` (refused or
-  failed before anything was sent: policy, validation, queue, header command, unknown server or tool) and
-  `transport` (connect failed, or the call was sent and the transport failed).
+- Every gateway error carries the server name and description. Errors are of three classes: `gateway` (refused or
+  failed before anything was sent: policy, validation, queue, header command, unknown server or tool),
+  `transport` (connect failed, or the call was sent and the transport failed) and `auth` (an OAuth server needs a
+  login, its token could not be refreshed, or it answered 401 or 403; see [In the gateway](#in-the-gateway)). An
+  `auth` error that needs a login also has `_meta["mcp-lazy-gateway"].auth` with the authorization URL.
 - The gateway advertises no client capabilities to children and answers any request a child makes of it (sampling,
   elicitation, roots) with "method not found". Child log notifications go to the profile log.
 
@@ -537,6 +575,8 @@ re-initializes the session and sends it once more.
   `outcome unknown, may have executed; do not blindly retry`.
 - A call that waited for a free slot of the child longer than its `timeout_s` fails with a message saying it was
   **not sent**; so do policy, validation and connect failures.
+- A 401 (or 403 `insufficient_scope`) from an OAuth server in answer to the call itself: the call is **not
+  resent** either. The reply is an `auth` error and the audit outcome is `auth-rejected`.
 - `timeout_s` expiry: `timed out after Ns ... the call may still be running on the child; do not blindly retry`.
 - When the client cancels, the timeout expires, or stdin closes, the gateway sends `notifications/cancelled` to
   the child and writes a `cancelled`, `timeout` or `aborted` audit record.
@@ -568,7 +608,7 @@ mode) and parsed from it.
 
 - Each call works on an immutable snapshot; calls already running finish on theirs.
 - A server removed from the profile takes no new calls and closes after its running calls drain.
-- A change of `url`, `headers`, `command`, `args` or `env` starts a new connection generation (connection, tool
+- A change of `url`, `headers`, `command`, `args`, `env`, `auth` or `oauth` starts a new connection generation (connection, tool
   cache and header cache are dropped). A policy-only change keeps the connection.
 - An invalid file, or one without the active profile, is rejected: the old config stays in force and the error is
   reported to the model and logged.
@@ -585,8 +625,8 @@ is `genesis` (profile, config hash, version, pid, and how the profile was select
 
 - `reload`: applied or rejected, old and new config hash.
 - `call-started`: written **before** the call is sent.
-- `call-finished`: outcome `ok`, `child-error`, `transport-unknown`, `timeout`, `cancelled`, `aborted` or
-  `not-sent`, and the duration.
+- `call-finished`: outcome `ok`, `child-error`, `transport-unknown`, `timeout`, `cancelled`, `aborted`,
+  `auth-rejected` (an OAuth server answered the call with 401, nothing was resent) or `not-sent`, and the duration.
 - `policy-deny`.
 - `policy-edit`: written by the [policy command](#the-policy-command) to a file of its own, whose genesis has
   `"source": "cli"` and `profile: null`.

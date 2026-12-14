@@ -1859,33 +1859,3 @@ async fn t_c29_the_test_switch_is_announced_on_stderr() {
     );
     assert_eq!(o.err.trim().lines().count(), 1, "{}", o.err);
 }
-
-// ----- T-C30 interim guard (chunk A only; delete when the gateway is wired) ----------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t_c30_the_gateway_refuses_oauth_servers_in_this_build() {
-    let web = FakeHttp::start().await;
-    let h = harness(&config_of(json!({
-        "o": {"transport": "http", "url": web.url(), "auth": "oauth", "allow": ["echo"]}
-    })));
-    for _ in 0..4 {
-        let r = h.call("o", "echo", json!({"text": "x"})).await;
-        assert!(is_error(&r), "{r}");
-        let t = text_of(&r);
-        assert!(
-            t.contains("not supported by the gateway in this build"),
-            "{t}"
-        );
-        assert!(!t.contains("circuit breaker"), "{t}");
-    }
-    assert_eq!(
-        h.gw.slot_for_test("o").unwrap().failures(),
-        0,
-        "the breaker is not counted"
-    );
-    assert_eq!(web.received(), 0);
-    assert!(
-        web.auth_seen().is_empty(),
-        "nothing at all was sent to the server"
-    );
-}
