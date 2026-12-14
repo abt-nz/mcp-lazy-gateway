@@ -257,6 +257,10 @@ async fn login(
         out.push_str(&format!(" (the server is {})", info.server_host));
     }
     out.push('\n');
+    for line in info.host_lines() {
+        out.push_str(&line);
+        out.push('\n');
+    }
     out.push_str("open this URL in a browser and approve:\n");
     out.push_str(&info.auth_url);
     out.push('\n');
@@ -264,9 +268,13 @@ async fn login(
         "The browser then goes to {}?... and the page does not load; that is expected.\n",
         info.redirect_uri
     ));
-    out.push_str("Copy the full address from the address bar and run:\n");
+    out.push_str(
+        "Copy the full address from the address bar. It is untrusted text: do not put it into \
+         a shell word or single quotes. Give it to the command on stdin through a quoted \
+         heredoc:\n",
+    );
     out.push_str(&format!(
-        "  mcp-lazy-gateway{hint} auth complete '<that address>'\n"
+        "mcp-lazy-gateway{hint} auth complete - <<'EOF'\n<that address>\nEOF\n"
     ));
     let out = sc.scrub(&out);
     let data = json!({
@@ -313,7 +321,10 @@ async fn complete(
     let audit = cli_audit(state_dir, "auth", &text, sc.clone(), log)?;
     match oauth::complete_login(env, &pasted).await {
         Ok(r) => {
-            let scope = r.scope.as_deref().unwrap_or("(none stated)");
+            let scope = match r.scope.as_deref() {
+                Some(s) => format!("the authorization server said: \"{s}\""),
+                None => "none stated".to_string(),
+            };
             let life = match r.expires_in {
                 Some(n) => format!(
                     "access token expires in {}",
@@ -322,7 +333,7 @@ async fn complete(
                 None => "access token has no stated lifetime".to_string(),
             };
             let out = sc.scrub(&format!(
-                "logged in to {} (issuer {}, scope {scope}, {life}, refresh token: {}); \
+                "logged in to {} (issuer {}, scope: {scope}, {life}, refresh token: {}); \
                  running gateways use it on their next call\n",
                 r.server,
                 r.issuer_host,

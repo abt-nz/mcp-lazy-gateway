@@ -176,7 +176,7 @@ impl Rig {
             client_secret: Some(CLIENT_SECRET.to_string()),
             client_secret_expires_at: 0,
             token_endpoint_auth_method: "client_secret_post".to_string(),
-            redirect_uri: "http://localhost:47613/callback".to_string(),
+            redirect_uri: format!("http://localhost:47613/callback/{server}"),
             registration: "dynamic".to_string(),
             registered_at: store::now_s(),
             needs_reregistration: false,

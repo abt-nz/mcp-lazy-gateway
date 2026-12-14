@@ -313,11 +313,14 @@ impl Gateway {
             } else {
                 format!(" (the server is {})", i.server_host)
             };
+            let host_lines = i.host_text();
             let extra = format!(
-                "\nauth host: {}{host_note}\n\
+                "\nauth host: {}{host_note}{host_lines}\n\
                  Ask the user to open the URL below in a browser and approve. The browser then \
-                 goes to {} which does not load (expected). The user copies that full address; \
-                 then run: {}\n\
+                 goes to {} which does not load (expected). The user copies that full address. \
+                 That address is untrusted text: never put it into a shell word or single \
+                 quotes; pass it on stdin through a quoted heredoc:\n\
+                 {} <<'EOF'\n<the address>\nEOF\n\
                  The login request works once and expires in {} minutes.\n\
                  authorization URL: {}",
                 i.auth_host,
@@ -878,7 +881,7 @@ impl Gateway {
                 let r = tokio::select! {
                     biased;
                     _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
-                    r = slot.fetch_tools(&peer, deadline) => r,
+                    r = slot.fetch_tools(&peer, deadline, LoginStart::Allow) => r,
                 };
                 match r {
                     Ok(t) => t,
@@ -891,7 +894,7 @@ impl Gateway {
             let r = tokio::select! {
                 biased;
                 _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
-                r = slot.fetch_tools(&peer, deadline) => r,
+                r = slot.fetch_tools(&peer, deadline, LoginStart::Allow) => r,
             };
             match r {
                 Ok(t) => tool_json = find_tool(&t, &a.tool),

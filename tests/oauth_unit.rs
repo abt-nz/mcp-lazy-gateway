@@ -240,6 +240,23 @@ fn t_u5_verifier_and_state_shape() {
 
 // ----- T-U6 http::oauth_error and the body cap -------------------------------------------
 
+/// What an authorization server says is always wrapped: `the authorization server said: "..."`.
+const SAID: &str = "the authorization server said: \"";
+
+#[test]
+fn t_u6_server_text_is_printable_ascii_and_cannot_close_its_quotes() {
+    let sc = Scrubber::new();
+    let body = json!({
+        "error": "bad\"code",
+        "error_description": "x\"\nforged line\u{202e}\u{e9}\" and more",
+    });
+    let out = http::oauth_error(400, &body, &sc);
+    assert!(out.starts_with(SAID) && out.ends_with('"'), "{out}");
+    assert!(out.chars().all(|c| (' '..='~').contains(&c)), "{out:?}");
+    // only the wrapper's own two quotes are left
+    assert_eq!(out.matches('"').count(), 2, "{out}");
+}
+
 #[test]
 fn t_u6_description_is_scrubbed_then_capped() {
     let sc = Scrubber::new();
@@ -251,9 +268,10 @@ fn t_u6_description_is_scrubbed_then_capped() {
     let out = http::oauth_error(400, &body, &sc);
     assert!(out.contains("invalid_grant"), "{out}");
     assert!(!out.contains("fake-secret-1"), "{out}");
-    // "invalid_grant: " + at most 200 characters + an ellipsis
+    // the wrapper + "invalid_grant: " + at most 200 characters + an ellipsis + the quote
+    assert!(out.starts_with(SAID), "{out}");
     assert!(
-        out.chars().count() <= "invalid_grant: ".len() + 201,
+        out.chars().count() <= SAID.len() + "invalid_grant: ".len() + 201 + 1,
         "{}",
         out.chars().count()
     );
@@ -297,7 +315,12 @@ fn t_u6_error_code_is_printable_and_capped() {
     let body = json!({"error": format!("bad\nerr\u{7}{}", "x".repeat(200))});
     let out = http::oauth_error(400, &body, &sc);
     assert!(!out.chars().any(char::is_control), "{out:?}");
-    assert!(out.chars().count() <= 64 + 4, "{}", out.chars().count());
+    assert!(out.starts_with(SAID), "{out}");
+    assert!(
+        out.chars().count() <= SAID.len() + 64 + 1,
+        "{}",
+        out.chars().count()
+    );
 }
 
 #[test]

@@ -69,8 +69,9 @@ pub enum Outcome {
     Cancelled,
     /// Gateway shutdown (stdin EOF) while the call was in flight.
     Aborted,
-    /// The server answered the call with 401 (or 403 insufficient scope). The gateway did
-    /// not resend it; the server rejected it before running it.
+    /// The transport reported a 401 (or 403 insufficient scope) for the call. The gateway
+    /// did not resend it. The 401 normally answered the POST of the call, which the server
+    /// then did not run; the outcome is unknown if a 401 came after a POST was accepted.
     AuthRejected(String),
 }
 

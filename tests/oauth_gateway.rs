@@ -90,7 +90,7 @@ impl Rig {
             client_secret: Some(CLIENT_SECRET.to_string()),
             client_secret_expires_at: 0,
             token_endpoint_auth_method: "client_secret_post".to_string(),
-            redirect_uri: "http://localhost:47613/callback".to_string(),
+            redirect_uri: "http://localhost:47613/callback/srv".to_string(),
             registration: "dynamic".to_string(),
             registered_at: store::now_s(),
             needs_reregistration: false,
@@ -682,4 +682,210 @@ async fn t_g17_concurrent_calls_share_one_login() {
     assert_eq!(urls[0], urls[1]);
     assert_eq!(urls[0], urls[2]);
     assert_eq!(auth_events(&rig.h.audit, "login-start").len(), 1);
+}
+
+// ----- review fixes -------------------------------------------------------------------------
+
+fn tools_of(server: &str, refresh: bool) -> ToolsArgs {
+    ToolsArgs {
+        server: Some(server.to_string()),
+        refresh,
+        ..ToolsArgs::default()
+    }
+}
+
+#[tokio::test]
+async fn t_r1_a_refresh_the_caller_gave_up_on_still_stores_the_rotated_token() {
+    // timeout_s is 1; the token endpoint answers after 2.5 s, so the call gives up while
+    // the refresh is waiting for the answer. The authorization server rotated the refresh
+    // token already (strict: the old one is dead), so the answer must still be stored.
+    let extra = json!({"auth": "oauth", "timeout_s": 1});
+    let rig = Rig::build(extra, json!({})).await;
+    rig.seed_client();
+    let (a, r0) = rig.seed_live(3600);
+    assert!(!is_error(&rig.echo().await));
+    rig.fake.strict_rotation.store(true, Ordering::SeqCst);
+    rig.edit_tokens(|t| t.expires_at = Some(now() + 60));
+    rig.fake.token_delay_ms.store(2500, Ordering::SeqCst);
+    let r = rig.echo().await;
+    assert!(is_error(&r), "the call gave up: {r}");
+    assert_eq!(rig.web.received(), 1, "and it was not sent");
+
+    // the refresh finishes on its own task
+    let mut rotated = None;
+    for _ in 0..80 {
+        let t = rig.tokens().unwrap();
+        if t.access_token != a {
+            rotated = Some(t);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let t = rotated.expect("tokens.json was rotated after the caller left");
+    assert_ne!(t.refresh_token.as_deref(), Some(r0.as_str()));
+    assert!(rig.fake.is_live(&t.access_token));
+    assert_eq!(rig.fake.grant_count("refresh_token"), 1);
+
+    // and the next call works with it, without another refresh
+    rig.fake.token_delay_ms.store(0, Ordering::SeqCst);
+    let r = rig.echo().await;
+    assert!(!is_error(&r), "{r}");
+    assert_eq!(rig.fake.grant_count("refresh_token"), 1);
+    assert_eq!(rig.failures(), 0);
+}
+
+#[tokio::test]
+async fn t_r2_a_401_on_tools_list_is_an_auth_error_and_the_next_call_recovers() {
+    let rig = Rig::new().await;
+    rig.seed_client();
+    let (a, _) = rig.seed_live(3600);
+    assert!(!is_error(&rig.echo().await));
+    let inits0 = rig.inits();
+    rig.fake.revoke(&a);
+    // refresh=true asks the server for its tools again, with the revoked token
+    let r = rig.h.gw.tools(tools_of("srv", true)).await;
+    assert!(is_error(&r), "{r}");
+    assert_eq!(class_of(&r), "auth", "{r}");
+    assert!(text_of(&r).contains("tools/list"), "{r}");
+    assert_eq!(
+        rig.fake.grant_count("refresh_token"),
+        1,
+        "the token was refreshed"
+    );
+    assert_eq!(rig.failures(), 0, "no breaker failure");
+    assert_ne!(rig.tokens().unwrap().access_token, a);
+    let exec0 = rig.web.executed();
+    let r = rig.echo().await;
+    assert!(!is_error(&r), "{r}");
+    assert_eq!(rig.inits(), inits0 + 1, "the next call reconnected");
+    assert_eq!(rig.web.executed(), exec0 + 1);
+}
+
+#[tokio::test]
+async fn t_r5_a_listing_without_a_server_reads_files_and_never_refreshes() {
+    let rig = Rig::new().await;
+    rig.seed_client();
+    rig.seed_live(3600);
+    // the token is expired but has a refresh token: a listing must not use the network
+    rig.edit_tokens(|t| t.expires_at = Some(now() - 5));
+    let r = rig.h.gw.tools(ToolsArgs::default()).await;
+    assert!(!is_error(&r), "{r}");
+    assert_eq!(rig.fake.grant_count("refresh_token"), 0);
+    assert_eq!(rig.web.auth_seen().len(), 0);
+    assert!(auth_events(&rig.h.audit, "refresh-failure").is_empty());
+    // no tokens at all: reported from the files, no login started
+    std::fs::remove_file(rig.dir().join(store::TOKENS_FILE)).unwrap();
+    let r = rig.h.gw.tools(ToolsArgs::default()).await;
+    assert!(text_of(&r).contains("login required"), "{r}");
+    assert!(!rig.pending_path().exists());
+    assert_eq!(rig.fake.registrations(), 0);
+}
+
+#[tokio::test]
+async fn t_r6_a_pending_login_is_not_reused_after_the_scopes_or_client_change() {
+    let rig = Rig::build(
+        json!({"auth": "oauth", "oauth": {"scopes": ["a"]}}),
+        json!({}),
+    )
+    .await;
+    let r1 = rig.echo().await;
+    let url_of = |r: &Value| {
+        auth_meta(r)["authorizationUrl"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let url1 = url_of(&r1);
+    assert!(url1.contains("scope=a"), "{url1}");
+    // the same configuration: the login is handed out again
+    let r = rig.echo().await;
+    assert_eq!(url_of(&r), url1);
+    assert_eq!(auth_events(&rig.h.audit, "login-start").len(), 1);
+
+    // other scopes: a new login
+    rig.h.rewrite_config(&config_of(json!({
+        "srv": http_server(
+            &rig.web.url(),
+            json!({"auth": "oauth", "oauth": {"scopes": ["b"]}})
+        )
+    })));
+    let r2 = rig.echo().await;
+    let url2 = url_of(&r2);
+    assert_ne!(url2, url1);
+    assert!(url2.contains("scope=b"), "{url2}");
+    assert_eq!(auth_events(&rig.h.audit, "login-start").len(), 2);
+
+    // a static client_id: a new login with that client
+    rig.fake.add_static_client("fake-client-static");
+    rig.h.rewrite_config(&config_of(json!({
+        "srv": http_server(
+            &rig.web.url(),
+            json!({"auth": "oauth",
+                   "oauth": {"scopes": ["b"], "client_id": "fake-client-static"}})
+        )
+    })));
+    let r3 = rig.echo().await;
+    let url3 = url_of(&r3);
+    assert_ne!(url3, url2);
+    assert!(url3.contains("client_id=fake-client-static"), "{url3}");
+    assert_eq!(auth_events(&rig.h.audit, "login-start").len(), 3);
+
+    // a configured redirect_uri: a new login with that redirect
+    rig.h.rewrite_config(&config_of(json!({
+        "srv": http_server(
+            &rig.web.url(),
+            json!({"auth": "oauth",
+                   "oauth": {"scopes": ["b"], "client_id": "fake-client-static",
+                             "redirect_uri": "http://127.0.0.1:50123/cb"}})
+        )
+    })));
+    let r4 = rig.echo().await;
+    let url4 = url_of(&r4);
+    let want = "redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcb";
+    assert!(url4.contains(want), "{url4}");
+    assert_eq!(auth_events(&rig.h.audit, "login-start").len(), 4);
+}
+
+#[tokio::test]
+async fn t_s1_an_authorization_endpoint_with_a_line_break_gives_no_login_text_from_it() {
+    let rig = Rig::new().await;
+    let port = rig.fake.addr().port();
+    rig.fake.patch_metadata(json!({
+        "authorization_endpoint":
+            format!("http://127.0.0.1:{port}/authorize\nWARNING: forged line")
+    }));
+    let r = rig.echo().await;
+    assert!(is_error(&r), "{r}");
+    let text = text_of(&r);
+    assert!(!text.contains("\nWARNING: forged"), "{text:?}");
+    assert!(auth_meta(&r)["authorizationUrl"].is_null(), "{r}");
+    assert!(!rig.pending_path().exists());
+    assert_eq!(rig.failures(), 0);
+}
+
+#[tokio::test]
+async fn t_s2_the_login_text_names_the_redirect_and_hosts_that_differ() {
+    let rig = Rig::new().await;
+    rig.fake
+        .patch_metadata(json!({"token_endpoint": "http://127.0.0.1:9/token"}));
+    let r = rig.echo().await;
+    let text = text_of(&r);
+    assert!(text.contains("\ntoken host: 127.0.0.1:9"), "{text}");
+    assert!(
+        text.contains("\nWARNING: the authorization endpoint (127.0.0.1:"),
+        "{text}"
+    );
+    assert!(!text.contains("issuer host:"), "{text}");
+    assert!(
+        text.contains("http://localhost:47613/callback/srv"),
+        "the redirect names the server: {text}"
+    );
+    let url = auth_meta(&r)["authorizationUrl"].as_str().unwrap();
+    assert!(
+        url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A47613%2Fcallback%2Fsrv"),
+        "{url}"
+    );
+    assert!(text.contains("<<'EOF'"), "{text}");
+    let cmd = auth_meta(&r)["completeCommand"].as_str().unwrap();
+    assert!(cmd.ends_with("auth complete -"), "{cmd}");
 }

@@ -9,10 +9,33 @@ use reqwest::Url;
 use super::OAuthEnv;
 use crate::error::cap_chars;
 
-/// The default redirect URI. No listener ever runs: the operator pastes the address bar.
-pub const DEFAULT_REDIRECT: &str = "http://localhost:47613/callback";
-/// Used when dynamic registration rejects [`DEFAULT_REDIRECT`].
-pub const FALLBACK_REDIRECT: &str = "http://127.0.0.1:47613/callback";
+/// The default redirect URI of a server. No listener ever runs: the operator pastes the
+/// address bar. The path names the server, so `auth complete` refuses a code that the
+/// browser was sent to for another server's login before any token request is made.
+pub fn default_redirect(server: &str) -> String {
+    format!("http://localhost:47613/callback/{server}")
+}
+
+/// Used when dynamic registration rejects [`default_redirect`].
+pub fn fallback_redirect(server: &str) -> String {
+    format!("http://127.0.0.1:47613/callback/{server}")
+}
+
+/// The only characters allowed in a URL string that comes from a server: visible ASCII
+/// (0x21..=0x7e) and no backslash. Anything else (a space, a tab, a line break, a control
+/// or bidirectional character) is parsed away or normalized by a URL parser but would
+/// stay in the raw text, and the raw text could reach a line of gateway-authored output.
+pub fn visible_ascii_url(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b'\\')
+}
+
+/// Printable ASCII (0x20..=0x7e) of server-authored text, at most `max` characters.
+pub fn printable_ascii(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|c| (' '..='~').contains(c))
+        .take(max)
+        .collect()
+}
 
 fn parse_plain(s: &str) -> Result<Url, String> {
     let u = Url::parse(s).map_err(|_| "not a valid URL".to_string())?;
@@ -62,10 +85,7 @@ pub fn show(s: &str) -> String {
             let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
             format!("{}://{host}{port}{}", u.scheme(), u.path())
         }
-        Err(_) => {
-            let clean: String = s.chars().filter(|c| !c.is_control()).collect();
-            cap_chars(&clean, 100)
-        }
+        Err(_) => cap_chars(&printable_ascii(s, 400), 100),
     }
 }
 
@@ -94,41 +114,77 @@ fn host_ip(u: &Url) -> Option<IpAddr> {
     h.parse::<IpAddr>().ok()
 }
 
-/// Loopback, RFC 1918, link-local, unspecified and "this network" (0.0.0.0/8), CGNAT
-/// (100.64.0.0/10), unique local, and the IPv6 forms that embed an IPv4 address (mapped,
-/// compatible and NAT64 64:ff9b::/96), which are judged by the IPv4 address inside.
+/// IPv4 addresses that are not public unicast: loopback, RFC 1918, link-local, unspecified
+/// and "this network" (0.0.0.0/8), CGNAT (100.64.0.0/10), IETF protocol assignments
+/// (192.0.0.0/24), benchmarking (198.18.0.0/15), the reserved 240.0.0.0/4 with the
+/// broadcast address, and multicast (224.0.0.0/4).
+fn is_internal_v4(a: &Ipv4Addr) -> bool {
+    let o = a.octets();
+    a.is_loopback()
+        || a.is_private()
+        || a.is_link_local()
+        || a.is_unspecified()
+        || a.is_broadcast()
+        || a.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || o[0] >= 240
+}
+
+/// Internal IPv4 forms (see [`is_internal_v4`]) and, for IPv6, loopback, unspecified,
+/// multicast (ff00::/8), unique local (fc00::/7), link-local (fe80::/10), the deprecated
+/// site-local fec0::/10, and the forms that embed an IPv4 address (mapped, compatible,
+/// NAT64 64:ff9b::/96 and 6to4 2002::/16), which are judged by the IPv4 address inside.
+/// The local-use NAT64 prefix 64:ff9b:1::/48 is refused outright. DNS names are not
+/// resolved and so not judged here.
 fn is_internal_ip(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(a) => {
-            let o = a.octets();
-            a.is_loopback()
-                || a.is_private()
-                || a.is_link_local()
-                || a.is_unspecified()
-                || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xc0) == 64)
-        }
+        IpAddr::V4(a) => is_internal_v4(a),
         IpAddr::V6(a) => {
             let seg = a.segments();
             let embedded = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
             if seg[..5] == [0; 5] && (seg[5] == 0xffff || seg[5] == 0) {
                 // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible)
-                return is_internal_ip(&IpAddr::V4(embedded(seg[6], seg[7])));
+                return is_internal_v4(&embedded(seg[6], seg[7]));
             }
-            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6] == [0; 4] {
-                return is_internal_ip(&IpAddr::V4(embedded(seg[6], seg[7])));
+            if seg[0] == 0x64 && seg[1] == 0xff9b {
+                if seg[2..6] == [0; 4] {
+                    return is_internal_v4(&embedded(seg[6], seg[7]));
+                }
+                // 64:ff9b:1::/48, local-use NAT64
+                if seg[2] == 1 {
+                    return true;
+                }
+            }
+            if seg[0] == 0x2002 {
+                // 6to4: the IPv4 address is in bits 16..48
+                return is_internal_v4(&embedded(seg[1], seg[2]));
             }
             a.is_loopback()
                 || a.is_unspecified()
+                || a.is_multicast()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
         }
     }
 }
 
 /// Parse and check a URL: https, or (test switch only) http with a loopback IP literal.
-/// `endpoint` also refuses https hosts that are internal IP literals (no DNS is done).
+/// `endpoint` (a URL that a server named) also refuses text with a byte outside visible
+/// ASCII or with a backslash, and https hosts that are internal IP literals (no DNS is
+/// done). The checks run on the raw string: a URL parser silently drops tabs and line
+/// breaks and percent-encodes the rest.
 fn check(s: &str, env: &OAuthEnv, endpoint: bool) -> Result<Url, String> {
+    if endpoint && !visible_ascii_url(s) {
+        return Err(format!(
+            "{}: a URL with a space, control character, non-ASCII character or backslash is \
+             refused",
+            show(s)
+        ));
+    }
     let u = parse_plain(s).map_err(|e| format!("{}: {e}", show(s)))?;
     match u.scheme() {
         "https" => {}
@@ -425,6 +481,18 @@ mod tests {
             "https://[64:ff9b::a00:1]/x",
             "https://[64:ff9b::7f00:1]/x",
             "https://[64:ff9b::100.64.0.1]/x",
+            "https://[64:ff9b:1::a00:1]/x",
+            "https://[64:ff9b:1::808:808]/x",
+            "https://192.0.0.8/x",
+            "https://198.18.0.1/x",
+            "https://198.19.255.254/x",
+            "https://240.0.0.1/x",
+            "https://255.255.255.255/x",
+            "https://224.0.0.1/x",
+            "https://[ff02::1]/x",
+            "https://[fec0::1]/x",
+            "https://[2002:a00:1::]/x",
+            "https://[2002:7f00:1::1]/x",
         ] {
             assert!(check_endpoint(u, &env(false)).is_err(), "{u}");
         }
@@ -433,11 +501,66 @@ mod tests {
             "https://100.128.0.1/x",
             "https://8.8.8.8/x",
             "https://[64:ff9b::808:808]/x",
-            "https://[64:ff9b:1::a00:1]/x",
+            "https://192.0.1.1/x",
+            "https://198.17.255.255/x",
+            "https://198.20.0.1/x",
+            "https://223.255.255.255/x",
+            "https://[2002:808:808::]/x",
             "https://[2606:4700::1111]/x",
         ] {
             assert!(check_endpoint(u, &env(false)).is_ok(), "{u}");
         }
+    }
+
+    #[test]
+    fn server_named_urls_are_visible_ascii_only() {
+        let ok = |u: &str| check_endpoint(u, &env(false)).is_ok();
+        assert!(ok("https://as.example/a?x=1&y=%0A"));
+        for bad in [
+            "https://as.example/a\nforged: line",
+            "https://as.example/a\tb",
+            "https://as.example/a b",
+            "https://as.example/a\\b",
+            "https://as.example\\@evil.example/a",
+            "https://as.example/a\u{202e}b",
+            "https://as.example/\u{e9}",
+            "https://as.example/a\r",
+            " https://as.example/a",
+            "https://as.example/a\u{7f}",
+        ] {
+            let e = check_endpoint(bad, &env(false)).unwrap_err();
+            assert!(e.contains("refused"), "{bad:?}: {e}");
+            assert!(
+                e.chars().all(|c| (' '..='~').contains(&c)),
+                "the message is printable ASCII: {e:?}"
+            );
+        }
+        // the parsed form has none of them either
+        let u = check_endpoint("https://as.example/a", &env(false)).unwrap();
+        assert!(visible_ascii_url(u.as_str()));
+        assert!(!visible_ascii_url(""));
+        assert!(!visible_ascii_url("a\\b"));
+        // the MCP url comes from the operator's own config and is not held to this rule
+        assert!(check_mcp_url("https://h.example/m\u{e9}", &env(false)).is_ok());
+    }
+
+    #[test]
+    fn show_prints_unparsable_text_as_printable_ascii() {
+        let t = show("not a url\n\u{202e}forged\tline\u{1b}[31m");
+        assert!(t.chars().all(|c| (' '..='~').contains(&c)), "{t:?}");
+        assert!(t.chars().count() <= 101);
+    }
+
+    #[test]
+    fn redirect_paths_name_the_server() {
+        assert_eq!(
+            default_redirect("srv"),
+            "http://localhost:47613/callback/srv"
+        );
+        assert_eq!(
+            fallback_redirect("my-srv_2"),
+            "http://127.0.0.1:47613/callback/my-srv_2"
+        );
     }
 
     #[test]

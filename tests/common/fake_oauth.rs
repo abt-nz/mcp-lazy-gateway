@@ -1,7 +1,8 @@
 //! A fake OAuth 2.1 authorization server: plain HTTP/1.1 over a TCP listener on 127.0.0.1,
 //! RFC 8414 / OpenID metadata, dynamic client registration and a token endpoint that checks
 //! PKCE, `redirect_uri`, `resource`, client authentication and refresh token rotation.
-//! Tokens look like `fake-access-N`, `fake-refresh-N`, `fake-secret-N`, `fake-code-N`.
+//! Tokens look like `fake-access-token-N`, `fake-refresh-token-N`, `fake-secret-value-N` and
+//! `fake-code-N` (access and refresh tokens and client secrets are at least 16 characters).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -287,10 +288,10 @@ impl St {
     }
 
     fn mint(&self, client_id: &str, force_refresh: bool) -> (String, Option<String>) {
-        let access = format!("fake-access-{}", self.next());
+        let access = format!("fake-access-token-{}", self.next());
         self.live_access.lock().unwrap().insert(access.clone());
         let refresh = if force_refresh || self.issue_refresh.load(Ordering::SeqCst) {
-            let r = format!("fake-refresh-{}", self.next());
+            let r = format!("fake-refresh-token-{}", self.next());
             self.refresh
                 .lock()
                 .unwrap()
@@ -530,7 +531,7 @@ impl St {
             .unwrap_or("none")
             .to_string();
         let secret = (self.issue_secret.load(Ordering::SeqCst) && method != "none")
-            .then(|| format!("fake-secret-{n}"));
+            .then(|| format!("fake-secret-value-{n}"));
         self.clients.lock().unwrap().insert(
             id.clone(),
             ClientRec {

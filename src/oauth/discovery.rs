@@ -162,7 +162,8 @@ pub async fn discover(srv: &OAuthServer) -> Result<Discovered, AuthFailure> {
     };
 
     let resource = match prm.get("resource").and_then(Value::as_str) {
-        Some(r) => r.to_string(),
+        Some(r) if urls::visible_ascii_url(r) => r.to_string(),
+        Some(_) => return fatal("the metadata resource is not a plain ASCII URL".into()),
         None => return fatal("protected resource metadata has no resource".into()),
     };
     match urls::same_resource(&resource, &srv.url) {
@@ -176,8 +177,12 @@ pub async fn discover(srv: &OAuthServer) -> Result<Discovered, AuthFailure> {
         }
     }
     let resource_canon = urls::canon(&resource).map_err(AuthFailure::Fatal)?;
-    let first_as = string_list(prm.get("authorization_servers")).and_then(|l| l.into_iter().next());
-    let Some(as_id) = first_as else {
+    let servers = string_list(prm.get("authorization_servers")).unwrap_or_default();
+    // Every entry is held to the plain ASCII rule, not only the one used.
+    if servers.iter().any(|a| !urls::visible_ascii_url(a)) {
+        return fatal("an authorization server URL is not plain ASCII".into());
+    }
+    let Some(as_id) = servers.into_iter().next() else {
         return fatal("protected resource metadata lists no authorization server".into());
     };
     let prm_scopes = string_list(prm.get("scopes_supported"));
@@ -203,15 +208,16 @@ pub async fn discover(srv: &OAuthServer) -> Result<Discovered, AuthFailure> {
     let metadata_source = as_candidates[idx].1;
 
     let issuer = match meta.get("issuer").and_then(Value::as_str) {
-        Some(i) if urls::same(i, &as_id) => i.to_string(),
+        Some(i) if urls::visible_ascii_url(i) && urls::same(i, &as_id) => i.to_string(),
         _ => return fatal("issuer mismatch in AS metadata".into()),
     };
     let endpoint = |key: &str| -> Result<String, AuthFailure> {
         let Some(e) = meta.get(key).and_then(Value::as_str) else {
             return fatal(format!("AS metadata has no {key}"));
         };
-        urls::check_endpoint(e, env).map_err(AuthFailure::Fatal)?;
-        Ok(e.to_string())
+        // The parsed serialization is what is stored and shown, never the raw text.
+        let u = urls::check_endpoint(e, env).map_err(AuthFailure::Fatal)?;
+        Ok(u.as_str().to_string())
     };
     let authorization_endpoint = endpoint("authorization_endpoint")?;
     let token_endpoint = endpoint("token_endpoint")?;

@@ -383,7 +383,7 @@ async fn t_c1_happy_path_with_server_add() {
         url.contains(&format!("resource={}", pct(&fx.resource()))),
         "{url}"
     );
-    assert_eq!(q["redirect_uri"], "http://localhost:47613/callback");
+    assert_eq!(q["redirect_uri"], "http://localhost:47613/callback/srv");
     assert!(!q.contains_key("scope"), "no scope is known: none is sent");
     assert!(o.out.contains("auth complete"), "{}", o.out);
     assert!(o.out.contains("single use"), "{}", o.out);
@@ -413,7 +413,7 @@ async fn t_c1_happy_path_with_server_add() {
     let reg = fx.fake.register_bodies.lock().unwrap()[0].clone();
     assert_eq!(
         reg["redirect_uris"],
-        json!(["http://localhost:47613/callback"])
+        json!(["http://localhost:47613/callback/srv"])
     );
     assert_eq!(reg["client_name"], "mcp-lazy-gateway");
     assert_eq!(reg["token_endpoint_auth_method"], "client_secret_post");
@@ -446,7 +446,7 @@ async fn t_c1_happy_path_with_server_add() {
     let form = fx.fake.token_forms.lock().unwrap()[0].clone();
     assert_eq!(form["code_verifier"], verifier);
     assert_eq!(form["resource"], fx.resource());
-    assert_eq!(form["redirect_uri"], "http://localhost:47613/callback");
+    assert_eq!(form["redirect_uri"], "http://localhost:47613/callback/srv");
     let c = fx.file("client.json").unwrap();
     assert_eq!(c["resource"], fx.resource());
     assert_eq!(c["issuer"], fx.fake.issuer());
@@ -727,6 +727,78 @@ async fn t_c9_a_localhost_dns_name_is_refused_even_with_the_test_switch() {
     assert!(!fx.has("pending.json"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_s1_an_endpoint_with_a_line_break_or_other_hidden_bytes_is_refused() {
+    let port = Fx::new().await.fake.addr().port();
+    for bad in [
+        format!("http://127.0.0.1:{port}/authorize\nWARNING: forged line"),
+        format!("http://127.0.0.1:{port}/authori\tze"),
+        format!("http://127.0.0.1:{port}/authorize x"),
+        format!("http://127.0.0.1:{port}/authorize\\y"),
+        format!("http://127.0.0.1:{port}/authorize\u{202e}"),
+    ] {
+        let fx = Fx::new().await;
+        fx.fake
+            .patch_metadata(json!({ "authorization_endpoint": bad }));
+        let o = fx.login_out().await;
+        o.fails();
+        assert!(!o.err.contains("\nWARNING: forged"), "{:?}", o.err);
+        assert!(!o.out.contains("forged"), "{:?}", o.out);
+        assert!(!fx.has("pending.json"), "{bad:?}");
+        assert_eq!(fx.fake.registrations(), 0, "{bad:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_s2_hosts_other_than_the_auth_host_are_named_with_a_warning() {
+    let fx = Fx::new().await;
+    // the token endpoint is on another host (here: another port)
+    fx.fake
+        .patch_metadata(json!({"token_endpoint": "http://127.0.0.1:9/token"}));
+    let o = fx.login_out().await;
+    o.ok();
+    let url = auth_url_of(&o.out);
+    assert!(o.out.contains("\ntoken host: 127.0.0.1:9\n"), "{}", o.out);
+    assert!(
+        o.out
+            .contains("\nWARNING: the authorization endpoint (127.0.0.1:"),
+        "{}",
+        o.out
+    );
+    assert!(
+        !o.out.contains("issuer host:"),
+        "the issuer is on the auth host: {}",
+        o.out
+    );
+    let at = |needle: &str| o.out.find(needle).unwrap();
+    assert!(at("token host:") < at(&url), "gateway lines come first");
+
+    // all on one host: no extra lines
+    let fx = Fx::new().await;
+    let o = fx.login_out().await;
+    o.ok();
+    assert!(
+        !o.out.contains("token host:") && !o.out.contains("issuer host:"),
+        "{}",
+        o.out
+    );
+    assert!(!o.out.contains("WARNING"), "{}", o.out);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_s3_the_hint_gives_the_address_through_a_quoted_heredoc() {
+    let fx = Fx::new().await;
+    let o = fx.login_out().await;
+    o.ok();
+    assert!(
+        o.out.contains(" auth complete - <<'EOF'\n<that address>\nEOF\n"),
+        "{}",
+        o.out
+    );
+    assert!(o.out.contains("untrusted"), "{}", o.out);
+    assert!(!o.out.contains("auth complete '"), "{}", o.out);
+}
+
 // ----- T-C10 client authentication methods -------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -815,30 +887,30 @@ async fn t_c11_dcr_rejecting_localhost_is_retried_with_127_0_0_1() {
     let bodies = fx.fake.register_bodies.lock().unwrap().clone();
     assert_eq!(
         bodies[0]["redirect_uris"],
-        json!(["http://localhost:47613/callback"])
+        json!(["http://localhost:47613/callback/srv"])
     );
     assert_eq!(
         bodies[1]["redirect_uris"],
-        json!(["http://127.0.0.1:47613/callback"])
+        json!(["http://127.0.0.1:47613/callback/srv"])
     );
     assert_eq!(
         query(&url)["redirect_uri"],
-        "http://127.0.0.1:47613/callback"
+        "http://127.0.0.1:47613/callback/srv"
     );
     assert_eq!(
         fx.pending()["redirect_uri"],
-        "http://127.0.0.1:47613/callback"
+        "http://127.0.0.1:47613/callback/srv"
     );
     let redirect = fx.fake.approve(&url);
     assert!(
-        redirect.starts_with("http://127.0.0.1:47613/callback?"),
+        redirect.starts_with("http://127.0.0.1:47613/callback/srv?"),
         "{redirect}"
     );
     fx.complete(&redirect).await.ok();
     assert!(fx.has("tokens.json"));
     assert_eq!(
         fx.file("client.json").unwrap()["redirect_uri"],
-        "http://127.0.0.1:47613/callback"
+        "http://127.0.0.1:47613/callback/srv"
     );
 }
 
@@ -1215,13 +1287,15 @@ async fn t_c20_a_bad_token_response_is_refused_without_leaking_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_c21_a_pasted_url_must_be_the_redirect_address() {
-    for what in ["port", "path", "host"] {
+    for what in ["port", "path", "other-server", "host"] {
         let fx = Fx::new().await;
         let url = fx.login().await;
         let redirect = fx.fake.approve(&url);
         let bad = match what {
             "port" => redirect.replacen("localhost:47613", "localhost:47614", 1),
-            "path" => redirect.replacen("/callback?", "/other?", 1),
+            "path" => redirect.replacen("/callback/srv?", "/other?", 1),
+            // the mix-up: the address of a login of another server
+            "other-server" => redirect.replacen("/callback/srv?", "/callback/other?", 1),
             _ => redirect.replacen("localhost", "evil.example.com", 1),
         };
         assert_ne!(bad, redirect, "{what}");
@@ -1750,7 +1824,7 @@ async fn t_c27_an_issuer_change_warns_and_completing_moves_the_pin() {
         client_secret: None,
         client_secret_expires_at: 0,
         token_endpoint_auth_method: "none".to_string(),
-        redirect_uri: "http://localhost:47613/callback".to_string(),
+        redirect_uri: "http://localhost:47613/callback/srv".to_string(),
         registration: "dynamic".to_string(),
         registered_at: now_s(),
         needs_reregistration: false,

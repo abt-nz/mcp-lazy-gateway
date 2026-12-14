@@ -142,24 +142,27 @@ pub fn error_code(body: &Value) -> Option<&str> {
     body.get("error").and_then(Value::as_str)
 }
 
-/// `error` (visible ASCII, at most 64 characters) and, when given, the description with
-/// control characters stripped, scrubbed and then capped at 200 characters.
+/// What an authorization server said, in the one form that may reach a message: printable
+/// ASCII only (`error` at most 64 characters), double quotes turned into single quotes so
+/// that the text cannot close the wrapper, secrets scrubbed, the description capped at
+/// 200 characters, all wrapped as `the authorization server said: "..."`. The wrapper
+/// tells a reader (and an agent) whose words these are.
 pub fn describe_error(error: &str, description: Option<&str>, sc: &Scrubber) -> String {
-    let code: String = error
-        .chars()
-        .filter(|c| (' '..='~').contains(c))
-        .take(64)
-        .collect();
-    let mut out = sc.scrub(&code);
+    let plain = |s: &str, max: usize| -> String {
+        urls::printable_ascii(s, max)
+            .chars()
+            .map(|c| if c == '"' { '\'' } else { c })
+            .collect()
+    };
+    let mut out = sc.scrub(&plain(error, 64));
     if let Some(d) = description {
-        let clean: String = d.chars().filter(|c| !c.is_control()).collect();
-        let desc = cap_chars(&sc.scrub(&clean), 200);
+        let desc = cap_chars(&sc.scrub(&plain(d, 4000)), 200);
         if !desc.is_empty() {
             out.push_str(": ");
             out.push_str(&desc);
         }
     }
-    out
+    format!("the authorization server said: \"{out}\"")
 }
 
 /// The text for a failed OAuth request. The body never goes anywhere else.
@@ -186,17 +189,27 @@ mod tests {
         let desc = format!("bad fake-code-9 {}", "x".repeat(1000));
         let body = json!({"error": "invalid_grant", "error_description": desc});
         let t = oauth_error(400, &body, &sc);
-        assert!(t.starts_with("invalid_grant: bad [redacted] "));
+        let head = "the authorization server said: \"invalid_grant: bad [redacted] x";
+        assert!(t.starts_with(head));
         assert!(!t.contains("fake-code-9"));
-        assert!(t.chars().count() <= "invalid_grant: ".len() + 201);
-        assert!(t.ends_with('…'));
+        let head = "the authorization server said: \"invalid_grant: ";
+        assert!(t.chars().count() <= head.len() + 201 + 1);
+        assert!(t.ends_with("…\""));
     }
 
     #[test]
     fn control_characters_and_non_json() {
         let sc = Scrubber::new();
         let body = json!({"error": "bad\u{7}\nerr", "error_description": "a\u{1b}[31m\r\nb"});
-        assert_eq!(oauth_error(400, &body, &sc), "baderr: a[31mb");
+        assert_eq!(
+            oauth_error(400, &body, &sc),
+            "the authorization server said: \"baderr: a[31mb\""
+        );
+        let body = json!({"error": "e\"x", "error_description": "caf\u{e9} \u{202e}\"q\""});
+        assert_eq!(
+            oauth_error(400, &body, &sc),
+            "the authorization server said: \"e'x: caf 'q'\""
+        );
         assert_eq!(oauth_error(400, &Value::Null, &sc), "HTTP 400");
         assert_eq!(oauth_error(502, &json!({"x": 1}), &sc), "HTTP 502");
     }

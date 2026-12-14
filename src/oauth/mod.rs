@@ -28,7 +28,14 @@ use crate::config::{OAuthOptions, ServerConfig};
 use crate::log::ProfileLog;
 use crate::scrub::Scrubber;
 
-pub use flow::{complete_login, logout, status, CompleteError, CompleteReport, LoginOrigin};
+pub use flow::{
+    complete_login, logout, status, status_of_url, CompleteError, CompleteReport, LoginOrigin,
+};
+
+/// Access tokens, refresh tokens and client secrets shorter than this are refused: the
+/// scrubber could not keep such a value out of text without shredding unrelated words, and
+/// a value that short is no secret.
+pub const MIN_SECRET_LEN: usize = 16;
 
 /// What the OAuth code needs from its surroundings.
 #[derive(Debug, Clone)]
@@ -65,6 +72,8 @@ pub struct OAuthServer {
     audit: Arc<dyn AuditSink>,
     /// The access token in use; shared with the HTTP client of the transport.
     token: Arc<RwLock<Option<String>>>,
+    /// The token the transport sent last (written by the HTTP client).
+    sent: Arc<RwLock<Option<String>>>,
     /// Serializes refreshes inside this process.
     refresh_mx: tokio::sync::Mutex<()>,
     /// 0 to 60 s, so that processes do not refresh in lock step.
@@ -89,6 +98,7 @@ impl OAuthServer {
             log,
             audit,
             token: Arc::new(RwLock::new(None)),
+            sent: Arc::new(RwLock::new(None)),
             refresh_mx: tokio::sync::Mutex::new(()),
             jitter_s: pkce::jitter_s(),
         }
@@ -97,6 +107,16 @@ impl OAuthServer {
     /// The cell holding the access token in use (the transport reads it per request).
     pub fn token_cell(&self) -> Arc<RwLock<Option<String>>> {
         self.token.clone()
+    }
+
+    /// The cell the transport records the token of each request in.
+    pub fn sent_cell(&self) -> Arc<RwLock<Option<String>>> {
+        self.sent.clone()
+    }
+
+    /// The access token the transport sent last, if any request went out.
+    pub fn last_sent_token(&self) -> Option<String> {
+        self.sent.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The access token currently in the cell.
@@ -163,6 +183,8 @@ pub struct LoginInfo {
     pub auth_url: String,
     /// `host[:port]` of the authorization endpoint.
     pub auth_host: String,
+    /// `host[:port]` of the token endpoint.
+    pub token_host: String,
     /// `host[:port]` of the MCP url.
     pub server_host: String,
     pub expires_in_s: u64,
@@ -176,6 +198,39 @@ pub struct LoginInfo {
     pub old_issuer_host: Option<String>,
     /// An earlier pending login was overwritten.
     pub replaced_pending: bool,
+}
+
+impl LoginInfo {
+    /// Gateway-authored lines for the operator about where the login goes, shown whenever
+    /// a host other than the authorization host takes part: the issuer, the token endpoint
+    /// (where the code and the client credentials are sent), and a warning when the
+    /// authorization and token endpoints are on different hosts.
+    pub fn host_lines(&self) -> Vec<String> {
+        let issuer_host = urls::host_label_of(&self.issuer);
+        let mut v = Vec::new();
+        if issuer_host != self.auth_host {
+            v.push(format!("issuer host: {issuer_host}"));
+        }
+        if self.token_host != self.auth_host {
+            v.push(format!("token host: {}", self.token_host));
+            v.push(format!(
+                "WARNING: the authorization endpoint ({}) and the token endpoint ({}) are on \
+                 different hosts; approve only if that is expected for this server",
+                self.auth_host, self.token_host
+            ));
+        }
+        v
+    }
+
+    /// [`Self::host_lines`], each line preceded by a line break.
+    pub fn host_text(&self) -> String {
+        let mut out = String::new();
+        for line in self.host_lines() {
+            out.push('\n');
+            out.push_str(&line);
+        }
+        out
+    }
 }
 
 /// Why a token could not be had.

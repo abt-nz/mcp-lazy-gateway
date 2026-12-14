@@ -44,6 +44,7 @@ use crate::headers::HeaderResolver;
 use crate::log::ProfileLog;
 use crate::oauth::flow::LoginOrigin;
 use crate::oauth::transport::BearerClient;
+use crate::oauth::urls;
 use crate::oauth::{AuthFailure, LoginReason, OAuthEnv, OAuthServer};
 use crate::scrub::Scrubber;
 
@@ -387,9 +388,12 @@ pub enum SendOutcome {
     Timeout,
     Cancelled,
     Aborted,
-    /// An OAuth server answered the call with 401 (or 403 insufficient scope). The call was
-    /// rejected before it ran and is never resent. For a 401 the token was refreshed
-    /// meanwhile: `refresh_failure` is `None` when that worked.
+    /// The transport reported a 401 (or 403 insufficient scope) for the call of an OAuth
+    /// server. The gateway never resends it. The 401 normally answered the POST of the call
+    /// (the server then did not run it), but rmcp does not tell the POST apart from a later
+    /// request of the same call, so the outcome is unknown if a 401 came after the POST was
+    /// accepted. For a 401 the token was refreshed meanwhile: `refresh_failure` is `None`
+    /// when that worked.
     AuthRejected {
         detail: String,
         /// 403 insufficient scope: no refresh was tried.
@@ -682,6 +686,8 @@ impl ChildSlot {
                 Err(e)
             }
             Err(ConnectFailure::OAuth(f)) => {
+                // Starting a login talks to the network; do not hold the connection lock.
+                drop(guard);
                 let e = self.auth_failure_to_gw(*f, login).await;
                 self.set_auth_error(&e);
                 Err(e)
@@ -738,10 +744,43 @@ impl ChildSlot {
     }
 
     /// For a listing that must not connect: the "login required" error of an OAuth server
-    /// that has no usable token, else None. Starts no login and sends nothing to the server.
+    /// that has no usable token, else None. Reads the stored files only: no refresh, no
+    /// login started, nothing sent to any server.
     pub async fn login_required_error(&self) -> Option<GwError> {
         self.oauth.as_ref()?;
-        self.oauth_pre(LoginStart::ReportOnly).await.err()
+        let st = crate::oauth::status_of_url(
+            &self.deps.knobs.oauth,
+            &self.name,
+            self.spec.url.as_deref().unwrap_or(""),
+        );
+        let reason = match (st.state, st.reason.as_deref()) {
+            ("login-pending", _) => LoginReason::NoTokens,
+            ("login-required", Some("no-tokens")) => LoginReason::NoTokens,
+            ("login-required", Some("url-changed")) => LoginReason::UrlChanged,
+            ("login-required", Some("expired-no-refresh")) => LoginReason::ExpiredNoRefresh,
+            ("login-required", other) => {
+                let e = GwError::auth(
+                    format!(
+                        "the OAuth state of {} cannot be used ({}); run: {}",
+                        self.name,
+                        other.unwrap_or("unknown"),
+                        self.login_command()
+                    ),
+                    None,
+                );
+                self.set_auth_error(&e);
+                return Some(e);
+            }
+            _ => return None,
+        };
+        let f = AuthFailure::LoginRequired {
+            reason,
+            info: None,
+            detail: format!("login required: {}", reason.text()),
+        };
+        let e = self.auth_failure_to_gw(f, LoginStart::ReportOnly).await;
+        self.set_auth_error(&e);
+        Some(e)
     }
 
     /// Before every connect or call: a usable access token is in the shared cell (refreshed
@@ -753,7 +792,9 @@ impl ChildSlot {
         let Some(oauth) = &self.oauth else {
             return Err(GwError::gateway("OAuth needs a state dir"));
         };
-        match oauth.ensure_fresh().await {
+        // On a task of its own: a caller that gives up must not abort a refresh that already
+        // sent its token request (the rotated refresh token would be lost).
+        match oauth.ensure_fresh_detached().await {
             Ok(_) => Ok(()),
             Err(f) => {
                 let e = self.auth_failure_to_gw(f, login).await;
@@ -782,7 +823,7 @@ impl ChildSlot {
             info,
             login_command: login_command.clone(),
             complete_command: format!(
-                "mcp-lazy-gateway{} auth complete '<redirected address>'",
+                "mcp-lazy-gateway{} auth complete -",
                 self.deps.knobs.oauth.hint_flags
             ),
         };
@@ -855,10 +896,9 @@ impl ChildSlot {
     /// a second 401 is reported as a rejected fresh token, never as a login to start.
     async fn connect_oauth(
         &self,
-        oauth: &OAuthServer,
+        oauth: &Arc<OAuthServer>,
         timeout: Duration,
     ) -> Result<Conn, ConnectFailure> {
-        let used = oauth.current_token().unwrap_or_default();
         let first = match self.connect_once(timeout).await {
             Err(ConnectFailure::Auth(first)) => first,
             other => return other,
@@ -871,7 +911,9 @@ impl ChildSlot {
                 self.sanitize(&first)
             ),
         );
-        if let Err(e) = oauth.force_refresh(&used).await {
+        // The token the 401 was for is the one the transport sent last.
+        let used = oauth.last_sent_token().unwrap_or_default();
+        if let Err(e) = oauth.force_refresh_detached(used).await {
             return Err(ConnectFailure::OAuth(Box::new(e)));
         }
         match self.connect_once(timeout).await {
@@ -966,7 +1008,7 @@ impl ChildSlot {
         if let Some(oauth) = &self.oauth {
             // The bearer token is read from the shared cell on every request, so a refresh
             // never needs a new connection.
-            let bearer = BearerClient::new(client, oauth.token_cell());
+            let bearer = BearerClient::new(client, oauth.token_cell(), oauth.sent_cell());
             let transport = StreamableHttpClientTransport::with_client(bearer, config);
             return self.serve(transport, timeout).await;
         }
@@ -1040,11 +1082,12 @@ impl ChildSlot {
         &self,
         peer: &Peer<RoleClient>,
         deadline: Instant,
+        login: LoginStart,
     ) -> Result<Arc<Vec<Value>>, GwError> {
         // Clear the flag first (a list_changed arriving during the fetch keeps it set),
         // but only a successful fetch may leave it cleared.
         let was_dirty = self.tools_dirty.swap(false, Ordering::SeqCst);
-        let r = self.fetch_tools_inner(peer, deadline).await;
+        let r = self.fetch_tools_inner(peer, deadline, login).await;
         if r.is_err() && was_dirty {
             self.tools_dirty.store(true, Ordering::SeqCst);
         }
@@ -1055,7 +1098,9 @@ impl ChildSlot {
         &self,
         peer: &Peer<RoleClient>,
         deadline: Instant,
+        login: LoginStart,
     ) -> Result<Arc<Vec<Value>>, GwError> {
+        let epoch = self.conn_epoch.load(Ordering::SeqCst);
         let mut all: Vec<Value> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen: Vec<String> = Vec::new();
@@ -1071,6 +1116,12 @@ impl ChildSlot {
             let res = match tokio::time::timeout_at(deadline, peer.send_request(req)).await {
                 Err(_) => return Err(GwError::transport_not_sent("tools/list timed out")),
                 Ok(Err(e)) => {
+                    // A 401 is the server saying no to the token, not a broken transport.
+                    if self.oauth.is_some()
+                        && (e.is_authorization_required() || looks_like_401(&e.to_string()))
+                    {
+                        return Err(self.tools_list_rejected(epoch, login).await);
+                    }
                     return Err(GwError::transport_not_sent(format!(
                         "tools/list failed: {}",
                         self.sanitize(&e.to_string())
@@ -1106,6 +1157,35 @@ impl ChildSlot {
         Ok(arc)
     }
 
+    /// `tools/list` was answered with 401. Nothing was run (it is a read). Mark the
+    /// connection stale, so that the next call reconnects, and refresh the token that was
+    /// rejected; a refresh that needs a login is reported as the login-required error.
+    async fn tools_list_rejected(&self, epoch: u64, login: LoginStart) -> GwError {
+        if epoch != 0 && self.conn_epoch.load(Ordering::SeqCst) == epoch {
+            self.auth_stale.store(epoch, Ordering::SeqCst);
+        }
+        let Some(oauth) = &self.oauth else {
+            return GwError::transport_not_sent("tools/list was refused with 401");
+        };
+        let rejected = oauth.last_sent_token().unwrap_or_default();
+        let refresh = oauth.force_refresh_detached(rejected);
+        let e = match tokio::time::timeout(REFRESH_AFTER_REJECT, refresh).await {
+            Ok(Ok(_)) => GwError::auth(
+                "the server rejected the token for tools/list (HTTP 401); the token was \
+                 refreshed and nothing was sent; repeat the call, it reconnects first",
+                None,
+            ),
+            Ok(Err(f)) => self.auth_failure_to_gw(f, login).await,
+            Err(_) => GwError::auth(
+                "the server rejected the token for tools/list (HTTP 401) and the token \
+                 refresh timed out; nothing was sent",
+                None,
+            ),
+        };
+        self.set_auth_error(&e);
+        e
+    }
+
     /// Connect (if needed) and fetch the tool list; used by `refresh=true` and first use.
     pub async fn refresh_tools(
         self: Arc<Self>,
@@ -1125,7 +1205,7 @@ impl ChildSlot {
                 }
                 Ok(r) => r?,
             };
-        self.fetch_tools(&peer, deadline).await
+        self.fetch_tools(&peer, deadline, login).await
     }
 
     // ----- tools/call ----------------------------------------------------------------
@@ -1236,10 +1316,11 @@ impl ChildSlot {
         }
         let refresh_failure = match &self.oauth {
             Some(oauth) => {
-                let rejected = token_used.unwrap_or_default();
-                match tokio::time::timeout(REFRESH_AFTER_REJECT, oauth.force_refresh(&rejected))
-                    .await
-                {
+                // The token the transport sent last; the one read before the call may have
+                // been replaced since.
+                let rejected = oauth.last_sent_token().or(token_used).unwrap_or_default();
+                let refresh = oauth.force_refresh_detached(rejected);
+                match tokio::time::timeout(REFRESH_AFTER_REJECT, refresh).await {
                     Ok(Ok(_)) => None,
                     Ok(Err(f)) => Some(Box::new(f)),
                     Err(_) => Some(Box::new(AuthFailure::Transient(
@@ -1273,15 +1354,20 @@ fn classify(r: Result<ServerResult, ServiceError>, oauth: bool) -> SendOutcome {
             SendOutcome::TransportError("connection to the child closed".into())
         }
         Err(e) => {
-            // On an OAuth server a 401 (or 403 insufficient_scope) answered the POST of the
-            // call itself: the server did not run it.
+            // On an OAuth server a 401 (or 403 insufficient_scope) is reported for the call:
+            // normally the answer to its POST, so the server did not run it. rmcp's worker
+            // ends a response stream that fails later (a 401 on a resumption GET) with a
+            // closed-transport error, not with this one, but "did not run" is not promised.
             if oauth {
                 if let Some(ch) = e
                     .auth_challenge()
                     .filter(|c| c.contains("insufficient_scope"))
                 {
                     return SendOutcome::AuthRejected {
-                        detail: format!("insufficient scope: {}", cap_chars(ch, 200)),
+                        detail: format!(
+                            "insufficient scope; the server said: \"{}\"",
+                            cap_chars(&urls::printable_ascii(ch, 400).replace('"', "'"), 200)
+                        ),
                         scope: true,
                         refresh_failure: None,
                     };

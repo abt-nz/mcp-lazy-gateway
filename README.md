@@ -361,8 +361,9 @@ connectors that only offer OAuth (for example `https://mcp.miro.com`) can be use
 `oauth` is optional. `scopes` are requested at login; without them the scope of the server's 401 challenge is used,
 then the `scopes_supported` of its metadata, then none. `client_id` names a client you registered by hand (a public
 client, no secret) and skips dynamic registration. `redirect_uri` replaces the default
-`http://localhost:47613/callback`; it must be `http://` with `localhost`, the IPv4 loopback address or `[::1]`, an explicit port
-and no query. The `url` must be `https://` (or `http://` with a loopback IP literal) and have no query or fragment.
+`http://localhost:47613/callback/<server>` (the path names the server; `http://127.0.0.1:47613/callback/<server>`
+is tried when the authorization server refuses `localhost`); it must be `http://` with `localhost`, the IPv4
+loopback address or `[::1]`, an explicit port and no query, and is used exactly as configured. The `url` must be `https://` (or `http://` with a loopback IP literal) and have no query or fragment.
 
 ### Adding and logging in
 
@@ -383,10 +384,17 @@ mcp-lazy-gateway auth logout SERVER [--forget-client]
 - `auth login` finds the server's authorization server (RFC 9728 protected resource metadata, then RFC 8414 or
   OpenID Connect metadata), registers a client (dynamic client registration, RFC 7591) and prints an authorization
   URL on its own line, after a separate line `auth host: <host>` written by the gateway. Check that host before you
-  open the URL in a browser and approve.
-- The browser then goes to the redirect address, which does not load: no listener runs, that is expected. Copy the
-  full address from the address bar and run `auth complete '<that address>'` (`-` reads it from stdin). The
-  pasted address is never printed.
+  open the URL in a browser and approve. When the issuer or the token endpoint (where the code and the client
+  credentials go) is on another host than the authorization endpoint, the gateway also prints `issuer host:` and
+  `token host:` lines, and a `WARNING` line when the authorization and token endpoints are on different hosts:
+  approve only if that is expected for this server.
+- The browser then goes to the redirect address (`http://localhost:47613/callback/<server>?...`), which does not
+  load: no listener runs, that is expected. Copy the full address from the address bar and give it to
+  `auth complete` on stdin through a quoted heredoc, which is what the login text shows:
+  `auth complete - <<'EOF'`, the address, `EOF`. The address is untrusted text (it can come from a chat); do not
+  put it into single quotes or a shell word, where a quote in it would end the quoting. `auth complete URL` also
+  works. The pasted address is never printed. An address whose path is another server's redirect path is refused
+  before any request is made.
 - `auth logout` deletes the tokens and the pending login of a server (and with `--forget-client` the client
   registration and the issuer pin) on this machine. The authorization server is **not** contacted.
 
@@ -424,6 +432,8 @@ The gateway reads the same files as the commands above (give it the same `--stat
 `auth complete` is used by running gateways on their next call, with no restart.
 
 - **Refresh.** Before every connect and every `mcp_call` the gateway makes sure the stored access token is usable.
+  A refresh runs on a task of its own: a call that times out or is cancelled while its refresh waits for the
+  authorization server does not abort it, so a rotated refresh token is never lost.
   It is refreshed ahead of its expiry (120 s plus up to 60 s of random jitter, and never more than half of the
   token's lifetime), under a lock shared by all gateway processes and the CLI, so that two processes do not refresh
   one rotating refresh token twice: the second one finds the token the first stored and uses it. The new token
@@ -434,21 +444,27 @@ The gateway reads the same files as the commands above (give it the same `--stat
   with an error of class `auth` that starts the login itself: the text has an `auth host:` line, the
   authorization URL and the exact `auth complete` command, and `_meta["mcp-lazy-gateway"].auth` has the same as
   fields (`state`, `reason`, `authHost`, `serverHost`, `authorizationUrl`, `expiresInS`, `completeCommand`,
-  `loginCommand`). Ask the user to open the URL and to paste back the address the browser ends on, then run
-  `auth complete` with it. A pending login with at least 3 minutes left is handed out again instead of starting a
+  `loginCommand`; `completeCommand` is `... auth complete -`, the address goes in on stdin). The text also has
+  the `issuer host:` / `token host:` / `WARNING` lines described above when they apply. Ask the user to open the
+  URL and to paste back the address the browser ends on, then run `auth complete` with it through the quoted
+  heredoc the text shows. A pending login with at least 3 minutes left is handed out again instead of starting a
   new one, so repeated calls show the same URL. The gateway never completes a login and never moves the issuer
   pin: when the authorization server differs from the pinned one, when the configured `url` is not the one the
   tokens belong to, or when discovery or registration fails, the reply has **no URL** and tells the operator to run
   `auth login` (which prints the `WARNING` for a changed issuer). `mcp_servers` and `mcp_tools` without `server`
-  never start a login; they report that one is needed.
+  never start a login and never refresh a token: they read the stored files only and report that one is needed.
 - **401 at connect.** The token is refreshed and the connection is tried once more. A second 401 is reported as
   "the server rejected a freshly refreshed token" (error class `auth`, no URL): check the account and
   `oauth.scopes`, then run `auth login`.
-- **401 in the middle of a call.** The server did not run that call, but the gateway still **never sends it
-  again**: it refreshes the token, marks the connection as stale (the next call reconnects) and returns an error
+- **401 in the middle of a call.** The 401 normally answers the POST of the call, which the server then did not
+  run (if a 401 ever came after a POST was accepted, the outcome is unknown); the gateway **never sends the call
+  again** either way: it refreshes the token, marks the connection as stale (the next call reconnects) and returns an error
   of class `auth` saying the call was refused with 401 and not resent; the audit record of the call ends
   `auth-rejected`. Repeat the call only if it is safe. If the refresh fails with `invalid_grant`, the reply is the
   login-required one above.
+- **401 on `tools/list`** (the tool list is asked for again with a token the server no longer accepts) is an
+  `auth` error, not a transport failure: the token is refreshed, the connection is marked stale and the next call
+  reconnects. Nothing is run by a `tools/list`.
 - **403 `insufficient_scope`** is reported as an `auth` error. The client does not step up scopes: add the scope
   to `oauth.scopes` and log in again.
 - Login-required replies, failed refreshes and 401/403 answers are **not** connect failures: they never count
@@ -471,7 +487,20 @@ deny rule is required.
 ### Rules the client enforces
 
 - **https only** for the MCP url, the metadata, the authorization, token and registration endpoints. IP literals that
-  are loopback, private, link-local or unique-local are refused for the metadata and endpoints.
+  are not public unicast addresses are refused for the metadata and endpoints: loopback, private, link-local,
+  unspecified, `0.0.0.0/8`, CGNAT, `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4` (with the broadcast address),
+  multicast, unique local, site-local `fec0::/10`, and the IPv6 forms that embed an IPv4 address (mapped,
+  compatible, NAT64 `64:ff9b::/96` and 6to4 `2002::/16`, judged by the address inside; `64:ff9b:1::/48` is
+  refused). DNS names are **not** resolved or checked (see Known limits).
+- **URLs from a server are plain ASCII.** An endpoint, issuer, `resource` or `authorization_servers` entry with a
+  space, control character, non-ASCII character or backslash is refused, and the stored and shown form of an
+  endpoint is the parsed URL, so no text of an authorization server can add a line to what the gateway writes.
+- **Tokens and secrets are at least 16 characters.** A token response with a shorter access or refresh token, and
+  a registration with a shorter client secret, is refused. The tokens in use are registered with the scrubber
+  again on every refresh check, so other secrets cannot push them out of it.
+- **Text from a server is quoted.** What an authorization server or an MCP server says (`error`,
+  `error_description`, `scope`, an unparsable URL) is cut to printable ASCII and shown as
+  `the authorization server said: "..."`; it is never put into a line of its own.
 - **The resource must match.** The protected resource metadata must name the configured url as its `resource`
   (RFC 9728 3.3): same scheme, host, port, path (one trailing `/` ignored) and query. A resource that is only a
   prefix, or a different one, is refused. The `resource` sent in the requests (RFC 8707) is the metadata's string.
@@ -482,8 +511,12 @@ deny rule is required.
   are never sent to a url other than the one they were issued for.
 - **Single use.** A pending login is deleted the moment `auth complete` matches its `state`, whatever follows, and
   a login that nobody completes expires after 10 minutes. Starting a new login replaces the pending one.
-- A token endpoint error shows only the `error` and a truncated, scrubbed `error_description`; response bodies go
-  nowhere else.
+- A token endpoint error shows only the `error` and a truncated, scrubbed `error_description` (quoted as above);
+  response bodies go nowhere else.
+- **The redirect path names the server.** The default redirect is `http://localhost:47613/callback/<server>`, and
+  `auth complete` refuses an address whose scheme, host, port or path is not the redirect of the pending login it
+  matched by `state`, before any token request. A code that the browser got for another server's login (a mix-up
+  of two logins, or a pasted address from a different authorization server) cannot be redeemed against this one.
 - **"no OAuth discovery"** means the server answered 401 but publishes no OAuth metadata at all (the claude.ai
   connector for Docs is one): it does not support MCP OAuth, keep a direct connection for it.
 - Token client authentication follows what the authorization server offers: `none` if listed, else
@@ -715,6 +748,8 @@ Reads three places, in increasing precedence: top-level `mcpServers` of the Clau
 - stdio children see only the baseline environment `PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `USER`, `LOGNAME`
   plus the configured `env`.
 - Windows is not supported.
+- OAuth endpoint hosts that are DNS names are not resolved or checked: a name that resolves to an internal address
+  is accepted, because the gateway makes no DNS lookup of its own before connecting. Only IP literals are judged.
 
 ## Threat model
 
@@ -731,6 +766,19 @@ Defended against:
 5. A forged or mixed-up OAuth login: see [OAuth servers](#oauth-servers) (the operator sees the authorization host
    before opening the URL; the code in the pasted address is useless without the PKCE verifier, which never leaves
    `pending.json`; the agent sees the code once and it is single use).
+
+6. Text that tries to pass as the gateway's: what an authorization server or an MCP server says is cut to
+   printable ASCII, quoted and prefixed, and every URL it names must be plain ASCII, so it cannot add lines such as
+   `auth host:` or a different command to a login text.
+
+Residual risk, not defended: **login CSRF through the agent's context.** The authorization URL is shown to the
+agent (it is not a secret) and the agent hands the pasted address to `auth complete`. A model steered by
+injected text could ask you to open a URL of its choosing, or paste an address that completes a login started with
+someone else's account at the same authorization server, so that the server is later used under that account. The
+`auth host:` / `issuer host:` / `token host:` lines, the pinned issuer, the PKCE verifier and the `state` of the
+pending login limit what such an address can do (it must belong to a login this gateway started, once, within 10
+minutes), but they do not tell you whose account you approve. Open the URL only when you started the login, and
+check the account name the authorization server shows before you approve.
 
 Not defended: a local attacker on your machine, or anyone who can read your config or state directory. The checks
 on file ownership and mode are cheap hygiene, not a boundary. A child server you allow is trusted to do what its

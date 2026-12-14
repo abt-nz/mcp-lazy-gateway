@@ -92,7 +92,7 @@ impl Rig {
             client_secret: Some(CLIENT_SECRET.to_string()),
             client_secret_expires_at: 0,
             token_endpoint_auth_method: "client_secret_post".to_string(),
-            redirect_uri: "http://localhost:47613/callback".to_string(),
+            redirect_uri: "http://localhost:47613/callback/srv".to_string(),
             registration: "dynamic".to_string(),
             registered_at: store::now_s(),
             needs_reregistration: false,
@@ -727,4 +727,112 @@ async fn t_r14_a_tool_call_login_after_a_url_change_is_refused() {
     let rig = Rig::new().await;
     rig.set_client(|c| c.resource_canon = canon("https://old.example.com/mcp").unwrap());
     assert_start_login_refused(&rig, LoginReason::UrlChanged).await;
+}
+
+// ----- review fixes -------------------------------------------------------------------------
+
+#[tokio::test]
+async fn t_r1_a_detached_refresh_runs_to_the_end_when_its_caller_is_dropped() {
+    let rig = Rig::new().await;
+    let (a, r0) = rig.seed_live(60);
+    rig.fake.strict_rotation.store(true, Ordering::SeqCst);
+    rig.fake.token_delay_ms.store(600, Ordering::SeqCst);
+    let (srv, _, _) = rig.server(300);
+    let srv = Arc::new(srv);
+    let attempt = srv.ensure_fresh_detached();
+    let early = tokio::time::timeout(Duration::from_millis(100), attempt).await;
+    assert!(early.is_err(), "the caller gave up");
+
+    let mut stored = None;
+    for _ in 0..50 {
+        let t = rig.tokens().unwrap();
+        if t.access_token != a {
+            stored = Some(t);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let t = stored.expect("the rotated tokens were written after the caller left");
+    assert_ne!(t.refresh_token.as_deref(), Some(r0.as_str()));
+    assert_eq!(rig.refresh_requests(), 1);
+    // a later call uses them, with no second refresh
+    rig.fake.token_delay_ms.store(0, Ordering::SeqCst);
+    assert_eq!(srv.ensure_fresh_detached().await.unwrap(), t.access_token);
+    assert_eq!(
+        srv.current_token().as_deref(),
+        Some(t.access_token.as_str())
+    );
+    assert_eq!(rig.refresh_requests(), 1);
+}
+
+#[tokio::test]
+async fn t_s5_short_tokens_are_refused_and_the_stored_ones_stay() {
+    let rig = Rig::new().await;
+    let (a, r) = rig.fake.mint_pair(CLIENT_ID);
+    rig.seed_tokens(&a, Some(&r), Some(now() - 10));
+    let before = rig.tokens_bytes();
+    let (srv, _, _) = rig.server(300);
+    for body in [
+        json!({"access_token": "short-token-15c", "token_type": "Bearer", "expires_in": 3600}),
+        json!({"access_token": "fake-access-token-9", "token_type": "Bearer",
+               "refresh_token": "short-refresh-1"}),
+    ] {
+        rig.fake
+            .next_token_error
+            .lock()
+            .unwrap()
+            .push_back((200, body));
+        let err = srv.ensure_fresh().await.unwrap_err();
+        assert!(!matches!(err, AuthFailure::LoginRequired { .. }), "{err:?}");
+        assert_eq!(rig.tokens_bytes(), before);
+    }
+}
+
+#[tokio::test]
+async fn t_s5_a_token_in_use_survives_a_flood_of_other_secrets() {
+    let rig = Rig::new().await;
+    let (a, _) = rig.seed_live(3600);
+    let (srv, _, sc) = rig.server(300);
+    assert_eq!(srv.ensure_fresh().await.unwrap(), a);
+    for i in 0..3000 {
+        sc.add_secret(&format!("flood-secret-{i:06}"));
+    }
+    assert!(sc.scrub(&format!("x {a} y")).contains(&a), "evicted by the flood");
+    // the next ensure_fresh registers the live token again
+    assert_eq!(srv.ensure_fresh().await.unwrap(), a);
+    assert!(!sc.scrub(&format!("x {a} y")).contains(&a));
+}
+
+#[tokio::test]
+async fn t_s7_every_login_required_outcome_empties_the_token_cell() {
+    let rig = Rig::new().await;
+    let (srv, _, _) = rig.server(300);
+    let login_required = |e: &AuthFailure| matches!(e, AuthFailure::LoginRequired { .. });
+
+    // logged out under a running gateway
+    let (a, _) = rig.seed_live(3600);
+    assert_eq!(srv.ensure_fresh().await.unwrap(), a);
+    std::fs::remove_file(rig.dir().join(store::TOKENS_FILE)).unwrap();
+    assert!(login_required(&srv.ensure_fresh().await.unwrap_err()));
+    assert!(srv.current_token().is_none(), "no tokens");
+
+    // expired without a refresh token
+    let (a, _) = rig.seed_live(3600);
+    assert_eq!(srv.ensure_fresh().await.unwrap(), a);
+    rig.seed_tokens(&a, None, Some(now() - 5));
+    assert!(login_required(&srv.ensure_fresh().await.unwrap_err()));
+    assert!(srv.current_token().is_none(), "expired, no refresh token");
+
+    // the tokens belong to another url
+    let (a, _) = rig.seed_live(3600);
+    assert_eq!(srv.ensure_fresh().await.unwrap(), a);
+    rig.seed_tokens_for("http://127.0.0.1:1/other/", &a, None, Some(now() + 3600));
+    assert!(login_required(&srv.ensure_fresh().await.unwrap_err()));
+    assert!(srv.current_token().is_none(), "url changed");
+
+    // rejected, and no refresh token to replace it
+    rig.seed_tokens(&a, None, Some(now() + 3600));
+    assert_eq!(srv.ensure_fresh().await.unwrap(), a);
+    assert!(login_required(&srv.force_refresh(&a).await.unwrap_err()));
+    assert!(srv.current_token().is_none(), "rejected, no refresh token");
 }

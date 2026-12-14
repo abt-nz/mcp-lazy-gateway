@@ -17,20 +17,32 @@ use rmcp::transport::streamable_http_client::{
 };
 
 /// A `reqwest::Client` that sends the current value of a token cell as the bearer token.
-/// The `auth_header` rmcp passes in is ignored (the transport is built without one).
+/// The `auth_header` rmcp passes in is ignored (the transport is built without one). The
+/// token of every request is also written to `sent`, so that a 401 can be answered with a
+/// refresh of the token that was really sent, not of one read earlier.
 #[derive(Clone)]
 pub struct BearerClient {
     pub inner: reqwest::Client,
     pub token: Arc<RwLock<Option<String>>>,
+    pub sent: Arc<RwLock<Option<String>>>,
 }
 
 impl BearerClient {
-    pub fn new(inner: reqwest::Client, token: Arc<RwLock<Option<String>>>) -> Self {
-        Self { inner, token }
+    pub fn new(
+        inner: reqwest::Client,
+        token: Arc<RwLock<Option<String>>>,
+        sent: Arc<RwLock<Option<String>>>,
+    ) -> Self {
+        Self { inner, token, sent }
     }
 
     fn current(&self) -> Option<String> {
-        self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
+        let t = self.token.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut sent = self.sent.write().unwrap_or_else(|e| e.into_inner());
+        if *sent != t {
+            *sent = t.clone();
+        }
+        t
     }
 }
 

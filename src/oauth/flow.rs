@@ -50,6 +50,11 @@ fn visible_ascii(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// A token worth keeping: visible ASCII and at least [`super::MIN_SECRET_LEN`] long.
+fn token_like(s: &str) -> bool {
+    visible_ascii(s) && s.len() >= super::MIN_SECRET_LEN
+}
+
 /// Add the client authentication of the registered method to a token request. Returns
 /// the (id, secret) of `client_secret_basic`.
 fn client_auth(c: &ClientRecord, form: &mut Vec<(String, String)>) -> Option<(String, String)> {
@@ -95,7 +100,7 @@ fn parse_token_response(v: &Value) -> Result<ParsedToken, String> {
     let access = v
         .get("access_token")
         .and_then(Value::as_str)
-        .filter(|s| visible_ascii(s))
+        .filter(|s| token_like(s))
         .ok_or("token response has no valid access_token")?
         .to_string();
     match v.get("token_type").and_then(Value::as_str) {
@@ -111,13 +116,13 @@ fn parse_token_response(v: &Value) -> Result<ParsedToken, String> {
     };
     let refresh = match v.get("refresh_token") {
         None | Some(Value::Null) => None,
-        Some(x) => match x.as_str().filter(|s| visible_ascii(s)) {
+        Some(x) => match x.as_str().filter(|s| token_like(s)) {
             Some(s) => Some(s.to_string()),
             None => return Err("token response has an invalid refresh_token".into()),
         },
     };
     let scope = v.get("scope").and_then(Value::as_str).map(|s| {
-        let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+        let clean = urls::printable_ascii(s, 1000).replace('"', "'");
         cap_chars(&clean, 200)
     });
     Ok(ParsedToken {
@@ -166,6 +171,17 @@ pub fn build_auth_url(
     format!("{endpoint}{sep}{q}")
 }
 
+async fn join_refresh(
+    h: tokio::task::JoinHandle<Result<String, AuthFailure>>,
+) -> Result<String, AuthFailure> {
+    match h.await {
+        Ok(r) => r,
+        Err(_) => Err(AuthFailure::Transient(
+            "token refresh task failed".to_string(),
+        )),
+    }
+}
+
 impl OAuthServer {
     fn dir(&self) -> Result<PathBuf, AuthFailure> {
         match &self.env.state_dir {
@@ -196,16 +212,26 @@ impl OAuthServer {
         *self.token.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Put a token into the shared cell (and the scrubber) when it is not there yet.
+    /// Put a token into the shared cell. The live tokens are registered with the scrubber
+    /// every time (registering again makes them the newest entries, so a flood of other
+    /// secrets can never evict a token in use).
     fn publish(&self, t: &Tokens) -> String {
+        self.scrubber.add_secret(&t.access_token);
+        if let Some(r) = &t.refresh_token {
+            self.scrubber.add_secret(r);
+        }
         if self.current_token().as_deref() != Some(t.access_token.as_str()) {
-            self.scrubber.add_secret(&t.access_token);
-            if let Some(r) = &t.refresh_token {
-                self.scrubber.add_secret(r);
-            }
             *self.token.write().unwrap_or_else(|e| e.into_inner()) = Some(t.access_token.clone());
         }
         t.access_token.clone()
+    }
+
+    /// A refresh outcome that needs a login leaves no token in the shared cell: the
+    /// transport must not keep sending a token that is known to be gone or rejected.
+    fn clear_on_login_required<T>(&self, r: &Result<T, AuthFailure>) {
+        if matches!(r, Err(AuthFailure::LoginRequired { .. })) {
+            self.clear_cell();
+        }
     }
 
     /// `tokens.json`, checked against the configured url.
@@ -307,6 +333,7 @@ impl OAuthServer {
         drop(lock);
 
         let auth_host = urls::host_label_of(&reg.record.authorization_endpoint);
+        let token_host = urls::host_label_of(&reg.record.token_endpoint);
         let server_host = urls::host_label_of(&self.url);
         self.audit.auth_event(
             "login-start",
@@ -315,6 +342,7 @@ impl OAuthServer {
                 "origin": origin.as_str(),
                 "issuer": disc.issuer,
                 "auth_host": auth_host,
+                "token_host": token_host,
                 "redirect_uri": reg.record.redirect_uri,
                 "registration": reg.kind,
                 "issuer_changed": issuer_changed,
@@ -332,6 +360,7 @@ impl OAuthServer {
         Ok(LoginInfo {
             auth_url,
             auth_host,
+            token_host,
             server_host,
             expires_in_s: PENDING_TTL_S as u64,
             redirect_uri: reg.record.redirect_uri.clone(),
@@ -344,8 +373,10 @@ impl OAuthServer {
     }
 
     /// A pending login that can be handed out again: not expired, with at least
-    /// `min_left_s` seconds left, for the configured url, and not one that moves the issuer
-    /// pin. Reads the file without the lock (it is replaced atomically).
+    /// `min_left_s` seconds left, for the configured url, not one that moves the issuer
+    /// pin, and made with what the configuration says now (the same scopes when scopes are
+    /// configured, the same static `client_id`, the same `redirect_uri`). Reads the files
+    /// without the lock (they are replaced atomically).
     pub fn reusable_login(&self, min_left_s: i64) -> Option<LoginInfo> {
         let dir = self.dir().ok()?;
         let p = self
@@ -356,8 +387,37 @@ impl OAuthServer {
         if p.issuer_changed || p.resource_canon != canon || now + min_left_s > p.expires_at {
             return None;
         }
+        if self.opts.scopes.as_ref().is_some_and(|s| *s != p.scopes) {
+            return None;
+        }
+        let redirect_ok = match &self.opts.redirect_uri {
+            Some(u) => p.redirect_uri == *u,
+            None => {
+                p.redirect_uri == urls::default_redirect(&self.name)
+                    || p.redirect_uri == urls::fallback_redirect(&self.name)
+            }
+        };
+        if !redirect_ok {
+            return None;
+        }
+        // The registration this login was made with: its own, or the pinned one.
+        let client = match &p.pending_client {
+            Some(c) => c.clone(),
+            None => match self.read::<ClientRecord>(&dir.join(store::CLIENT_FILE)) {
+                Ok(Some(c)) if c.client_id == p.client_id => c,
+                _ => return None,
+            },
+        };
+        let client_ok = match &self.opts.client_id {
+            Some(id) => client.registration == "static" && client.client_id == *id,
+            None => client.registration != "static",
+        };
+        if !client_ok {
+            return None;
+        }
         Some(LoginInfo {
             auth_host: urls::host_label_of(&p.auth_url),
+            token_host: urls::host_label_of(&p.token_endpoint),
             server_host: urls::host_label_of(&self.url),
             expires_in_s: u64::try_from(p.expires_at - now).unwrap_or(0),
             redirect_uri: p.redirect_uri,
@@ -376,6 +436,12 @@ impl OAuthServer {
     /// The shared token cell holds the result.
     pub async fn ensure_fresh(&self) -> Result<String, AuthFailure> {
         let _guard = self.refresh_mx.lock().await;
+        let r = self.ensure_fresh_locked().await;
+        self.clear_on_login_required(&r);
+        r
+    }
+
+    async fn ensure_fresh_locked(&self) -> Result<String, AuthFailure> {
         let t1 = self.read_tokens()?;
         let now = store::now_s();
         let Some(exp) = t1.expires_at else {
@@ -401,8 +467,35 @@ impl OAuthServer {
     /// another process already stored a different token, that one is returned.
     pub async fn force_refresh(&self, rejected: &str) -> Result<String, AuthFailure> {
         let _guard = self.refresh_mx.lock().await;
+        let r = self.force_refresh_locked(rejected).await;
+        self.clear_on_login_required(&r);
+        r
+    }
+
+    async fn force_refresh_locked(&self, rejected: &str) -> Result<String, AuthFailure> {
         let t1 = self.read_tokens()?;
         self.refresh_locked(&t1.access_token, Some(rejected)).await
+    }
+
+    /// [`Self::ensure_fresh`] on a task of its own. A caller that is dropped or times out
+    /// (a gateway call gives up, an upstream cancel arrives) must not abort a refresh that
+    /// already sent its token request: the authorization server may have rotated the
+    /// refresh token, and the new one exists only in that response. The task runs to the
+    /// end and writes the new tokens; dropping the handle does not stop it.
+    pub async fn ensure_fresh_detached(self: &Arc<Self>) -> Result<String, AuthFailure> {
+        let this = self.clone();
+        let h = tokio::spawn(async move { this.ensure_fresh().await });
+        join_refresh(h).await
+    }
+
+    /// [`Self::force_refresh`] on a task of its own (see [`Self::ensure_fresh_detached`]).
+    pub async fn force_refresh_detached(
+        self: &Arc<Self>,
+        rejected: String,
+    ) -> Result<String, AuthFailure> {
+        let this = self.clone();
+        let h = tokio::spawn(async move { this.force_refresh(&rejected).await });
+        join_refresh(h).await
     }
 
     async fn refresh_locked(
@@ -688,7 +781,7 @@ pub async fn complete_login(env: &OAuthEnv, pasted: &str) -> Result<CompleteRepo
         return Err(fail(
             "as-error",
             format!(
-                "authorization server refused: {}",
+                "the login was refused; {}",
                 http::describe_error(e, description, &sc)
             ),
         ));
@@ -814,6 +907,11 @@ pub async fn logout(env: &OAuthEnv, name: &str, forget_client: bool) -> Result<(
 
 /// The stored state of a server: files only, no network, no lock.
 pub fn status(env: &OAuthEnv, name: &str, cfg: &ServerConfig) -> AuthStatus {
+    status_of_url(env, name, cfg.url.as_deref().unwrap_or(""))
+}
+
+/// [`status`] for a server whose configured url is at hand.
+pub fn status_of_url(env: &OAuthEnv, name: &str, url: &str) -> AuthStatus {
     let mk = |state: &'static str, reason: Option<&str>| AuthStatus {
         state,
         expires_in_s: None,
@@ -828,7 +926,7 @@ pub fn status(env: &OAuthEnv, name: &str, cfg: &ServerConfig) -> AuthStatus {
     };
     let dir = store::server_dir(state_dir, name);
     let log = ProfileLog::discard(Arc::new(Scrubber::new()));
-    let canon = urls::canon(cfg.url.as_deref().unwrap_or("")).ok();
+    let canon = urls::canon(url).ok();
     let now = store::now_s();
     match store::read_json::<Tokens>(&dir.join(store::TOKENS_FILE), &log) {
         Err(_) => mk("login-required", Some("unreadable-tokens")),
@@ -882,14 +980,14 @@ mod tests {
 
     #[test]
     fn token_response_checks() {
-        let ok = json!({"access_token": "fake-access-1", "token_type": "bearer",
-            "expires_in": 3600, "refresh_token": "fake-refresh-1", "scope": "a b"});
+        let ok = json!({"access_token": "fake-access-token-1", "token_type": "bearer",
+            "expires_in": 3600, "refresh_token": "fake-refresh-token-1", "scope": "a b"});
         let p = parse_token_response(&ok).unwrap();
-        assert_eq!(p.access, "fake-access-1");
+        assert_eq!(p.access, "fake-access-token-1");
         assert_eq!(p.expires_in, Some(3600));
-        assert_eq!(p.refresh.as_deref(), Some("fake-refresh-1"));
+        assert_eq!(p.refresh.as_deref(), Some("fake-refresh-token-1"));
         assert_eq!(p.scope.as_deref(), Some("a b"));
-        let bare = json!({"access_token": "fake-access-1", "token_type": "Bearer"});
+        let bare = json!({"access_token": "fake-access-token-1", "token_type": "Bearer"});
         let p = parse_token_response(&bare).unwrap();
         assert!(p.expires_in.is_none() && p.refresh.is_none());
         for bad in [
@@ -908,15 +1006,31 @@ mod tests {
             json!({"access_token": "x", "token_type": "Bearer", "expires_in": "NaN"}),
             json!({"access_token": "x", "token_type": "Bearer", "expires_in": true}),
             json!({"access_token": "x", "token_type": "Bearer", "refresh_token": 5}),
+            // shorter than 16 characters
+            json!({"access_token": "fake-access-123", "token_type": "Bearer"}),
+            json!({"access_token": "fake-access-token-1", "token_type": "Bearer",
+                "refresh_token": "fake-refresh-12"}),
         ] {
             assert!(parse_token_response(&bad).is_err(), "{bad}");
         }
+        let sixteen = json!({"access_token": "fake-access-1234", "token_type": "Bearer",
+            "refresh_token": "fake-refresh-123"});
+        assert!(parse_token_response(&sixteen).is_ok());
+    }
+
+    #[test]
+    fn scope_text_is_printable_ascii_without_quotes() {
+        let v = json!({"access_token": "fake-access-token-1", "token_type": "Bearer",
+            "scope": "a \"b\"\n\u{202e}c\u{e9}"});
+        let scope = parse_token_response(&v).unwrap().scope;
+        assert_eq!(scope.as_deref(), Some("a 'b'c"));
     }
 
     #[test]
     fn expires_in_accepts_integer_string_and_float() {
         let with = |x: Value| {
-            let v = json!({"access_token": "x", "token_type": "Bearer", "expires_in": x});
+            let v = json!({"access_token": "fake-access-token-1", "token_type": "Bearer",
+                "expires_in": x});
             parse_token_response(&v).map(|p| p.expires_in)
         };
         assert_eq!(with(json!(3600)), Ok(Some(3600)));
@@ -978,6 +1092,20 @@ mod tests {
             exp
         ));
         assert!(!same_redirect(&p("http://127.0.0.1:47613/callback"), exp));
+    }
+
+    #[test]
+    fn a_redirect_of_another_server_is_not_this_login() {
+        let exp = urls::default_redirect("alpha");
+        let ok = |u: &str| same_redirect(&Url::parse(u).unwrap(), &exp);
+        assert!(ok("http://localhost:47613/callback/alpha?code=a"));
+        assert!(!ok("http://localhost:47613/callback/beta?code=a"));
+        assert!(!ok("http://localhost:47613/callback?code=a"));
+        assert!(!ok("http://localhost:47613/callback/alpha/x?code=a"));
+        let exp = urls::fallback_redirect("alpha");
+        let ok = |u: &str| same_redirect(&Url::parse(u).unwrap(), &exp);
+        assert!(ok("http://127.0.0.1:47613/callback/alpha?code=a"));
+        assert!(!ok("http://localhost:47613/callback/alpha?code=a"));
     }
 
     #[test]

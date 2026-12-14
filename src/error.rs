@@ -51,7 +51,8 @@ pub struct AuthHint {
     pub info: Option<LoginInfo>,
     /// `mcp-lazy-gateway auth login <server>` with the flags of this gateway.
     pub login_command: String,
-    /// `mcp-lazy-gateway auth complete '<redirected address>'` with the same flags.
+    /// `mcp-lazy-gateway auth complete -` with the same flags (the address is read from
+    /// stdin).
     pub complete_command: String,
 }
 

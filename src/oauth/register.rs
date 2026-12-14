@@ -35,7 +35,7 @@ fn redirect_for(srv: &OAuthServer) -> String {
     srv.opts
         .redirect_uri
         .clone()
-        .unwrap_or_else(|| urls::DEFAULT_REDIRECT.to_string())
+        .unwrap_or_else(|| urls::default_redirect(&srv.name))
 }
 
 fn reusable(srv: &OAuthServer, disc: &Discovered, rec: &ClientRecord) -> bool {
@@ -64,8 +64,8 @@ fn reusable(srv: &OAuthServer, disc: &Discovered, rec: &ClientRecord) -> bool {
     match &srv.opts.redirect_uri {
         Some(u) => rec.redirect_uri == *u,
         None => {
-            rec.redirect_uri == urls::DEFAULT_REDIRECT
-                || rec.redirect_uri == urls::FALLBACK_REDIRECT
+            rec.redirect_uri == urls::default_redirect(&srv.name)
+                || rec.redirect_uri == urls::fallback_redirect(&srv.name)
         }
     }
 }
@@ -160,7 +160,7 @@ pub async fn ensure_client(
             "the authorization server of {name} offers no dynamic client registration; register \
              a client with redirect URI {default} and set servers.{name}.oauth.client_id",
             name = srv.name,
-            default = urls::DEFAULT_REDIRECT
+            default = urls::default_redirect(&srv.name)
         )));
     };
     let url = urls::check_endpoint(endpoint, &srv.env).map_err(AuthFailure::Fatal)?;
@@ -169,8 +169,8 @@ pub async fn ensure_client(
     let uris: Vec<String> = match &srv.opts.redirect_uri {
         Some(u) => vec![u.clone()],
         None => vec![
-            urls::DEFAULT_REDIRECT.to_string(),
-            urls::FALLBACK_REDIRECT.to_string(),
+            urls::default_redirect(&srv.name),
+            urls::fallback_redirect(&srv.name),
         ],
     };
     for (i, uri) in uris.iter().enumerate() {
@@ -220,6 +220,12 @@ fn parse_registration(
         .map(str::to_string);
     if let Some(s) = &secret {
         srv.scrubber.add_secret(s);
+        if s.len() < super::MIN_SECRET_LEN {
+            return Err(format!(
+                "registration response has a client_secret shorter than {} characters; refused",
+                super::MIN_SECRET_LEN
+            ));
+        }
     }
     let id = v
         .get("client_id")

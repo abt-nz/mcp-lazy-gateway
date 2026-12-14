@@ -30,6 +30,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `server add NAME --url URL [--auth oauth] [--scope S]... [--client-id ID] [--description T] [--prod]`: add an http
   server to servers.json (takes and prints no secrets, no `allow` list).
 - Audit record kinds `login-start`, `login-complete`, `refresh-failure`, `logout` and `server-add`.
+- OAuth hardening: the default redirect is `http://localhost:47613/callback/<server>`, so a code for another
+  server's login is refused before any request; `auth login` and login-required replies also print `issuer host:`
+  and `token host:` lines and a `WARNING` when the authorization and token endpoints are on different hosts; URLs
+  named by a server must be plain ASCII and endpoints are stored as parsed URLs; tokens and client secrets shorter
+  than 16 characters are refused; text of an authorization server is shown as `the authorization server said:
+  "..."` in printable ASCII; more internal IP literals are refused (CGNAT-like, benchmarking, reserved, multicast,
+  site-local, 6to4, local-use NAT64); the `auth complete` hint reads the address from stdin through a quoted
+  heredoc.
+- A token refresh runs on its own task, so a call that times out or is cancelled does not lose a rotated refresh
+  token; a 401 on `tools/list` is an `auth` error that refreshes the token and lets the next call reconnect; a
+  listing without `server` reads the stored files only; a pending login is reused only when the scopes, the static
+  `client_id` and the `redirect_uri` still match the configuration.
 
 ### Changed
 
