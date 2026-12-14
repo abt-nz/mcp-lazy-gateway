@@ -48,8 +48,8 @@ mod tests {
     #[test]
     fn rfc7636_vector() {
         assert_eq!(
-            challenge("dBjftJeZ4CVP-mJ92K9qkdOS0TQo0LjoBd6Aw3XzVPg"),
-            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGjSuw2-cM"
+            challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
     }
 

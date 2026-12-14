@@ -346,14 +346,22 @@ A server with `"auth": "oauth"` is reached with an OAuth 2.1 access token instea
 connectors that only offer OAuth (for example `https://mcp.miro.com`) can be used through the gateway.
 
 ```json
-"miro": { "transport": "http", "url": "https://mcp.miro.com", "auth": "oauth",
-          "oauth": { "scopes": ["boards:read", "boards:write"] } }
+{
+  "servers": {
+    "boards": {
+      "transport": "http",
+      "url": "https://mcp.example.com",
+      "auth": "oauth",
+      "oauth": { "scopes": ["boards:read", "boards:write"] }
+    }
+  }
+}
 ```
 
 `oauth` is optional. `scopes` are requested at login; without them the scope of the server's 401 challenge is used,
 then the `scopes_supported` of its metadata, then none. `client_id` names a client you registered by hand (a public
 client, no secret) and skips dynamic registration. `redirect_uri` replaces the default
-`http://localhost:47613/callback`; it must be `http://` with `localhost`, `127.0.0.1` or `[::1]`, an explicit port
+`http://localhost:47613/callback`; it must be `http://` with `localhost`, the IPv4 loopback address or `[::1]`, an explicit port
 and no query. The `url` must be `https://`.
 
 > The gateway process does not use these tokens yet: a call to an OAuth server returns a gateway error saying the

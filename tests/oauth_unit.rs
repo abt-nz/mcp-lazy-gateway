@@ -220,8 +220,8 @@ fn t_u4_miro_like_header() {
 #[test]
 fn t_u5_rfc7636_appendix_b_vector() {
     assert_eq!(
-        pkce::challenge("dBjftJeZ4CVP-mJ92K9qkdOS0TQo0LjoBd6Aw3XzVPg"),
-        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGjSuw2-cM"
+        pkce::challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
     );
 }
 
