@@ -227,9 +227,7 @@ what keeps a model from widening its own rights is Claude Code's permission sett
   "permissions": {
     "allow": [
       "Bash(mcp-lazy-gateway policy show:*)",
-      "Bash(mcp-lazy-gateway policy deny:*)",
-      "Bash(mcp-lazy-gateway * policy show *)",
-      "Bash(mcp-lazy-gateway * policy deny *)"
+      "Bash(mcp-lazy-gateway policy deny:*)"
     ],
     "ask": [
       "Bash(mcp-lazy-gateway policy undeny:*)",
@@ -245,8 +243,11 @@ what keeps a model from widening its own rights is Claude Code's permission sett
 }
 ```
 
-The second form of each rule covers global flags before the subcommand
-(`mcp-lazy-gateway --config ... policy undeny ...`). Checked with Claude Code in auto mode: **without** an `ask`
+The `ask` rules come in two forms: the second covers global flags before the subcommand
+(`mcp-lazy-gateway --config ... policy undeny ...`), so a leading option cannot skip the prompt. The `allow`
+rules have no such form on purpose: Claude Code warns that a `*` there allows any option, and `--state-dir`
+would move the audit record out of the main feed while `--config` would edit another file unasked. Calls with
+global flags then prompt, or go through the auto mode check. Checked with Claude Code in auto mode: **without** an `ask`
 rule, auto mode ran `policy undeny` with no prompt; **with** the rules above it asked the operator first. If you
 want the widening commands to be yours only, put them under `deny` instead and run them yourself.
 
@@ -312,12 +313,7 @@ Suggested Claude Code rules, next to the `policy` ones (the `deny` on reading an
       "Bash(mcp-lazy-gateway profile create:*)",
       "Bash(mcp-lazy-gateway profile add-project:*)",
       "Bash(mcp-lazy-gateway profile add-server:*)",
-      "Bash(mcp-lazy-gateway common add:*)",
-      "Bash(mcp-lazy-gateway * profile show *)",
-      "Bash(mcp-lazy-gateway * profile create *)",
-      "Bash(mcp-lazy-gateway * profile add-project *)",
-      "Bash(mcp-lazy-gateway * profile add-server *)",
-      "Bash(mcp-lazy-gateway * common add *)"
+      "Bash(mcp-lazy-gateway common add:*)"
     ],
     "ask": [
       "Bash(mcp-lazy-gateway profile remove-project:*)",

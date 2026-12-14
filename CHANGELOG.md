@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- README: the suggested Claude Code `allow` rules no longer include the `Bash(mcp-lazy-gateway * <subcommand> *)`
+  form, which Claude Code warns allows any option (`--state-dir`, `--config`); the `ask` rules keep both forms.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
