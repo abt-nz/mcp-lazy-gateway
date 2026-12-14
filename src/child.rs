@@ -737,6 +737,13 @@ impl ChildSlot {
             Some(self.sanitize(&e.message));
     }
 
+    /// For a listing that must not connect: the "login required" error of an OAuth server
+    /// that has no usable token, else None. Starts no login and sends nothing to the server.
+    pub async fn login_required_error(&self) -> Option<GwError> {
+        self.oauth.as_ref()?;
+        self.oauth_pre(LoginStart::ReportOnly).await.err()
+    }
+
     /// Before every connect or call: a usable access token is in the shared cell (refreshed
     /// first when it is about to expire). Nothing is sent to the MCP server on failure.
     async fn oauth_pre(&self, login: LoginStart) -> Result<(), GwError> {
@@ -868,16 +875,16 @@ impl ChildSlot {
             return Err(ConnectFailure::OAuth(Box::new(e)));
         }
         match self.connect_once(timeout).await {
-            Err(ConnectFailure::Auth(_)) => {
-                Err(ConnectFailure::OAuth(Box::new(AuthFailure::LoginRequired {
+            Err(ConnectFailure::Auth(_)) => Err(ConnectFailure::OAuth(Box::new(
+                AuthFailure::LoginRequired {
                     reason: LoginReason::RejectedAfterRefresh,
                     info: None,
                     detail: format!(
                         "login required: {}",
                         LoginReason::RejectedAfterRefresh.text()
                     ),
-                })))
-            }
+                },
+            ))),
             other => other,
         }
     }
@@ -1004,7 +1011,10 @@ impl ChildSlot {
             Ok(Err(e)) => {
                 let text = format!("{e}");
                 let oauth = self.oauth.is_some();
-                if oauth && e.auth_challenge().is_some_and(|c| c.contains("insufficient_scope")) {
+                if oauth
+                    && e.auth_challenge()
+                        .is_some_and(|c| c.contains("insufficient_scope"))
+                {
                     Err(ConnectFailure::Scope(
                         "insufficient scope (HTTP 403)".to_string(),
                     ))
@@ -1103,20 +1113,18 @@ impl ChildSlot {
         login: LoginStart,
     ) -> Result<Arc<Vec<Value>>, GwError> {
         let deadline = Instant::now() + connect_timeout;
-        let peer = match tokio::time::timeout_at(
-            deadline,
-            self.ensure_connected(connect_timeout, login),
-        )
-        .await
-        {
-            Err(_) => {
-                return Err(GwError::transport_not_sent(format!(
-                    "connect timed out after {}s",
-                    connect_timeout.as_secs()
-                )))
-            }
-            Ok(r) => r?,
-        };
+        let peer =
+            match tokio::time::timeout_at(deadline, self.ensure_connected(connect_timeout, login))
+                .await
+            {
+                Err(_) => {
+                    return Err(GwError::transport_not_sent(format!(
+                        "connect timed out after {}s",
+                        connect_timeout.as_secs()
+                    )))
+                }
+                Ok(r) => r?,
+            };
         self.fetch_tools(&peer, deadline).await
     }
 
@@ -1206,7 +1214,10 @@ impl ChildSlot {
                 detail,
                 scope: false,
                 ..
-            } => self.refresh_after_rejection(detail, epoch, token_used).await,
+            } => {
+                self.refresh_after_rejection(detail, epoch, token_used)
+                    .await
+            }
             other => other,
         }
     }
@@ -1265,7 +1276,10 @@ fn classify(r: Result<ServerResult, ServiceError>, oauth: bool) -> SendOutcome {
             // On an OAuth server a 401 (or 403 insufficient_scope) answered the POST of the
             // call itself: the server did not run it.
             if oauth {
-                if let Some(ch) = e.auth_challenge().filter(|c| c.contains("insufficient_scope")) {
+                if let Some(ch) = e
+                    .auth_challenge()
+                    .filter(|c| c.contains("insufficient_scope"))
+                {
                     return SendOutcome::AuthRejected {
                         detail: format!("insufficient scope: {}", cap_chars(ch, 200)),
                         scope: true,

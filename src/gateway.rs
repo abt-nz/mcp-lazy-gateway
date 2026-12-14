@@ -509,6 +509,9 @@ impl Gateway {
                 });
             } else if let Some(t) = cached {
                 results.insert(name.clone(), Some(Ok(t)));
+            } else if let Some(e) = slot.login_required_error().await {
+                // An OAuth server that needs a login is a per-server error, not "not checked".
+                results.insert(name.clone(), Some(Err(e)));
             } else {
                 results.insert(name.clone(), None);
             }

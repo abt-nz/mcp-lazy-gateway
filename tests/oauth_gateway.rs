@@ -672,7 +672,12 @@ async fn t_g17_concurrent_calls_share_one_login() {
     let (r1, r2, r3) = tokio::join!(rig.echo(), rig.echo(), rig.echo());
     let urls: Vec<String> = [&r1, &r2, &r3]
         .iter()
-        .map(|r| auth_meta(r)["authorizationUrl"].as_str().unwrap().to_string())
+        .map(|r| {
+            auth_meta(r)["authorizationUrl"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
         .collect();
     assert_eq!(urls[0], urls[1]);
     assert_eq!(urls[0], urls[2]);

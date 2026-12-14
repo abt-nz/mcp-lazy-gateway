@@ -272,7 +272,9 @@ impl Rig {
         let v = json_of(&self.gw.servers().await);
         let list = v["servers"].as_array().unwrap();
         let found = list.iter().find(|s| s["name"] == name);
-        found.unwrap_or_else(|| panic!("no server {name} in {v}")).clone()
+        found
+            .unwrap_or_else(|| panic!("no server {name} in {v}"))
+            .clone()
     }
 
     fn init_count(&self) -> usize {
@@ -425,7 +427,10 @@ async fn g3_after_complete_login_the_next_call_works_without_restart() {
     assert!(text_of(&r).contains("echo:hi"));
     let access = rig.access("srv");
     let seen = rig.web.auth_seen();
-    assert!(seen.iter().any(|a| *a == format!("Bearer {access}")), "{seen:?}");
+    assert!(
+        seen.iter().any(|a| *a == format!("Bearer {access}")),
+        "{seen:?}"
+    );
     assert_eq!(rig.failures("srv"), 0);
     assert_eq!(rig.server_entry("srv").await["auth"]["state"], "logged-in");
 }
@@ -497,13 +502,20 @@ async fn mid_call_401(with_challenge: bool) {
     let r = rig.echo().await;
     assert_auth_error(&r);
     assert!(text_of(&r).contains("did not resend"), "{}", text_of(&r));
-    assert_eq!(rig.web.received(), received + 1, "one tools/call, no replay");
+    assert_eq!(
+        rig.web.received(),
+        received + 1,
+        "one tools/call, no replay"
+    );
     assert_eq!(rig.web.executed(), executed, "the server did not run it");
     assert_eq!(rig.fake.grant_count("refresh_token"), 1);
     assert_ne!(rig.access("srv"), old, "the token was refreshed");
     assert_eq!(rig.failures("srv"), 0);
     assert_no_breaker(&r);
-    assert_eq!(rig.outcomes().last().map(String::as_str), Some("auth-rejected"));
+    assert_eq!(
+        rig.outcomes().last().map(String::as_str),
+        Some("auth-rejected")
+    );
 
     // the next call reconnects with the new token and succeeds
     let r = rig.echo().await;
@@ -546,10 +558,17 @@ async fn g6_mid_call_401_with_invalid_grant_gives_login_required_with_url() {
     let url = auth_url(&r).unwrap_or_else(|| panic!("a URL is expected: {r}"));
     assert!(url.contains("code_challenge="), "{url}");
     assert_eq!(auth_meta(&r)["state"], "login-required");
-    assert_eq!(rig.web.received(), received + 1, "one tools/call, no replay");
+    assert_eq!(
+        rig.web.received(),
+        received + 1,
+        "one tools/call, no replay"
+    );
     assert_eq!(rig.failures("srv"), 0);
     assert!(rig.tokens("srv").is_none(), "the dead tokens are gone");
-    assert_eq!(rig.outcomes().last().map(String::as_str), Some("auth-rejected"));
+    assert_eq!(
+        rig.outcomes().last().map(String::as_str),
+        Some("auth-rejected")
+    );
     let fails = rig.audit_of("refresh-failure");
     assert_eq!(fails.len(), 1, "{fails:?}");
     assert_eq!(fails[0]["data"]["server"], "srv");
@@ -605,7 +624,11 @@ async fn g7_connect_time_401_is_one_refresh_and_one_reconnect() {
     let new = rig.access("srv");
     assert_ne!(new, old);
     let seen = rig.web.auth_seen();
-    assert_eq!(seen.first().unwrap(), &format!("Bearer {old}"), "the first try");
+    assert_eq!(
+        seen.first().unwrap(),
+        &format!("Bearer {old}"),
+        "the first try"
+    );
     assert_eq!(seen.last().unwrap(), &format!("Bearer {new}"));
     assert_eq!(rig.failures("srv"), 0);
 }
@@ -622,7 +645,11 @@ async fn g7b_a_server_that_rejects_the_refreshed_token_is_an_auth_error_without_
         assert_no_breaker(&r);
         assert_eq!(rig.failures("srv"), 0, "call {i}");
     }
-    assert_eq!(rig.fake.grant_count("refresh_token"), 4, "one refresh per attempt");
+    assert_eq!(
+        rig.fake.grant_count("refresh_token"),
+        4,
+        "one refresh per attempt"
+    );
     assert_eq!(rig.web.executed(), 0);
     assert_eq!(rig.web.received(), 0, "no tools/call was ever sent");
     assert!(!rig.pending_path("srv").exists());
@@ -659,7 +686,10 @@ async fn g9_a_changed_issuer_gets_no_url_and_points_to_the_cli() {
     let t = text_of(&r);
     assert!(t.contains("auth login srv"), "{t}");
     assert!(!t.contains("authorization URL"), "{t}");
-    assert!(!rig.pending_path("srv").exists(), "no pending login is written");
+    assert!(
+        !rig.pending_path("srv").exists(),
+        "no pending login is written"
+    );
     assert!(rig.audit_of("login-start").is_empty());
     assert_eq!(rig.web.received(), 0);
     assert_eq!(rig.failures("srv"), 0);
@@ -769,13 +799,19 @@ async fn g11_no_token_or_secret_appears_in_any_reply_log_or_audit_file() {
     }
     let log_out = rig.mcp_log("log").await;
     let audit_out = rig.mcp_log("audit").await;
-    assert!(audit_out.contains("login-start"), "the audit view is not empty");
+    assert!(
+        audit_out.contains("login-start"),
+        "the audit view is not empty"
+    );
     assert!(!secret_in(&log_out), "mcp_log kind=log leaks a secret");
     assert!(!secret_in(&audit_out), "mcp_log kind=audit leaks a secret");
     let mut hits = Vec::new();
     let mut files = 0;
     scan_dir(&rig.state, &mut hits, &mut files);
-    assert!(files >= 2, "the scan saw the profile log and the audit file");
+    assert!(
+        files >= 2,
+        "the scan saw the profile log and the audit file"
+    );
     assert!(hits.is_empty(), "secrets in {hits:?}");
 }
 
@@ -787,8 +823,14 @@ async fn g12_listing_all_servers_starts_no_login_but_naming_one_does() {
     let all = rig.gw.tools(tools_args(None)).await;
     let t = text_of(&all);
     assert!(t.contains("login required"), "{t}");
-    assert!(!t.contains("authorization URL"), "no URL without a named server: {t}");
-    assert!(!rig.pending_path("srv").exists(), "no pending login was created");
+    assert!(
+        !t.contains("authorization URL"),
+        "no URL without a named server: {t}"
+    );
+    assert!(
+        !rig.pending_path("srv").exists(),
+        "no pending login was created"
+    );
     assert!(rig.audit_of("login-start").is_empty());
     assert_eq!(rig.fake.registrations(), 0);
     assert_eq!(rig.failures("srv"), 0);
@@ -828,12 +870,18 @@ async fn g14_mcp_servers_shows_the_auth_state_and_null_for_other_servers() {
     let e = rig.server_entry("srv").await;
     assert_eq!(e["auth"]["type"], "oauth");
     assert_eq!(e["auth"]["state"], "login-required");
-    assert_eq!(e["state"], "not yet connected", "mcp_servers never connects");
+    assert_eq!(
+        e["state"], "not yet connected",
+        "mcp_servers never connects"
+    );
     assert_eq!(rig.web.auth_seen().len(), 0);
 
     let r = rig.echo().await;
     let url = auth_url(&r).expect("URL");
-    assert_eq!(rig.server_entry("srv").await["auth"]["state"], "login-pending");
+    assert_eq!(
+        rig.server_entry("srv").await["auth"]["state"],
+        "login-pending"
+    );
 
     let pasted = rig.fake.approve(&url);
     complete_login(&rig.env(), &pasted).await.unwrap();
@@ -873,11 +921,19 @@ async fn g16_transport_failures_open_the_breaker_but_auth_failures_do_not() {
     for _ in 0..2 {
         let r = rig.call("dead", json!({"text": "hi"})).await;
         assert!(is_error(&r), "{r}");
-        assert_ne!(error_class(&r), "auth", "a refused connection is no auth error: {r}");
+        assert_ne!(
+            error_class(&r),
+            "auth",
+            "a refused connection is no auth error: {r}"
+        );
     }
     assert!(rig.failures("dead") >= 2);
     let r = rig.call("dead", json!({"text": "hi"})).await;
-    assert!(text_of(&r).contains("circuit breaker open"), "{}", text_of(&r));
+    assert!(
+        text_of(&r).contains("circuit breaker open"),
+        "{}",
+        text_of(&r)
+    );
     // the server with auth problems is unaffected
     assert_eq!(rig.failures("srv"), 0);
 }
