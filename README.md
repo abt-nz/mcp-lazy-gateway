@@ -156,7 +156,7 @@ Code runs in. The profile is chosen once, when the gateway starts:
 
 1. `--profile NAME`, if given (an unknown name is an error);
 2. otherwise the profile with the **longest** `projects` entry that contains the working directory. Paths are
-   compared **component-wise** (`/p/corp` matches `/p/corp/sub` but not `/p/corp2`), after canonicalizing both
+   compared **component-wise** (`/p/work` matches `/p/work/sub` but not `/p/work2`), after canonicalizing both
    sides (symlinks resolved; an entry that does not exist is normalized lexically);
 3. otherwise **no profile**: only the `common` servers.
 
@@ -173,7 +173,7 @@ server.
   entry that matched); the genesis record of the audit file carries the same as `profile`, `selected_by` and
   `matched_project`.
 
-Servers keep unique, honest names (for example `sessions-corp` and `sessions-home`); there are no aliases.
+Servers keep unique, honest names (for example `sessions-work` and `sessions-home`); there are no aliases.
 
 **What to put behind the gateway.** Heavy or rarely used servers. A server whose own instructions matter in
 every session (for example a per-project `sessions`-like server) is better registered with Claude Code directly,
@@ -713,7 +713,7 @@ Reads three places, in increasing precedence: top-level `mcpServers` of the Clau
 - New servers get **`allow: ["*"]`**: every tool is usable at once; narrow it with `policy deny` if needed. Set
   `prod: true` by hand to label a production server.
 - `--as <name>` stores the server under another name (only with exactly one `--server`), for example to keep
-  `sessions` of two projects apart as `sessions-corp` and `sessions-home`.
+  `sessions` of two projects apart as `sessions-work` and `sessions-home`.
 - `--profile <profile>` creates that profile or extends it: the imported servers are added to its `servers` and
   the canonical `--project` path to its `projects`, so a gateway started in that project selects it.
 - stdio and SSE entries are refused, and so is any url or header value containing an unexpanded `${VAR}`: move

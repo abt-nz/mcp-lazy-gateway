@@ -1005,33 +1005,33 @@ mod tests {
     #[test]
     fn select_by_cwd_component_wise_and_longest() {
         let cfg = profiles_cfg(
-            r#"{"corp":{"servers":["a"],"projects":["/nonexistent-mlg/p/corp"]},
-                "deep":{"servers":["b"],"projects":["/nonexistent-mlg/p/corp/sub/"]},
-                "other":{"servers":["c"],"projects":["/nonexistent-mlg/p/corp2"]}}"#,
+            r#"{"work":{"servers":["a"],"projects":["/nonexistent-mlg/p/work"]},
+                "deep":{"servers":["b"],"projects":["/nonexistent-mlg/p/work/sub/"]},
+                "other":{"servers":["c"],"projects":["/nonexistent-mlg/p/work2"]}}"#,
             "[]",
         );
         let sel = |cwd: &str| select_profile(&cfg, None, Some(Path::new(cwd))).unwrap();
-        let s = sel("/nonexistent-mlg/p/corp");
-        assert_eq!(s.profile.as_deref(), Some("corp"));
+        let s = sel("/nonexistent-mlg/p/work");
+        assert_eq!(s.profile.as_deref(), Some("work"));
         assert_eq!(s.selected_by, SelectedBy::Cwd);
         assert_eq!(
             s.matched_project.as_deref(),
-            Some("/nonexistent-mlg/p/corp")
+            Some("/nonexistent-mlg/p/work")
         );
         assert_eq!(
-            sel("/nonexistent-mlg/p/corp/x/y").profile.as_deref(),
-            Some("corp")
+            sel("/nonexistent-mlg/p/work/x/y").profile.as_deref(),
+            Some("work")
         );
         assert_eq!(
-            sel("/nonexistent-mlg/p/corp2/x").profile.as_deref(),
+            sel("/nonexistent-mlg/p/work2/x").profile.as_deref(),
             Some("other")
         );
         assert_eq!(
-            sel("/nonexistent-mlg/p/corp/sub/z").profile.as_deref(),
+            sel("/nonexistent-mlg/p/work/sub/z").profile.as_deref(),
             Some("deep")
         );
         assert_eq!(
-            sel("/nonexistent-mlg/p/corp/./sub/../sub")
+            sel("/nonexistent-mlg/p/work/./sub/../sub")
                 .profile
                 .as_deref(),
             Some("deep")
@@ -1042,7 +1042,7 @@ mod tests {
         let f = select_profile(
             &cfg,
             Some("other"),
-            Some(Path::new("/nonexistent-mlg/p/corp")),
+            Some(Path::new("/nonexistent-mlg/p/work")),
         )
         .unwrap();
         assert_eq!(f.profile.as_deref(), Some("other"));
