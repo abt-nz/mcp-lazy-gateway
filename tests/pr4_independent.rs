@@ -715,7 +715,10 @@ fn release_actions_are_pinned_to_commit_shas_with_version_comments() {
 #[test]
 fn ci_workflow_uses_only_github_hosted_runners_and_pinned_actions() {
     let w = root_file(".github/workflows/ci.yml");
-    assert!(!w.contains("self-hosted"), "ci.yml must not use self-hosted runners");
+    assert!(
+        !w.contains("self-hosted"),
+        "ci.yml must not use self-hosted runners"
+    );
     assert!(
         job_block(&w, "ci").contains("runs-on:"),
         "job ci must declare runs-on"
@@ -732,7 +735,10 @@ fn ci_workflow_uses_only_github_hosted_runners_and_pinned_actions() {
         uses += 1;
         let after = l.split("uses:").nth(1).unwrap().trim();
         let spec = after.split('#').next().unwrap().trim();
-        let sha = spec.split('@').nth(1).unwrap_or_else(|| panic!("no pin: {l}"));
+        let sha = spec
+            .split('@')
+            .nth(1)
+            .unwrap_or_else(|| panic!("no pin: {l}"));
         assert!(
             sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
             "{l}"
