@@ -12,8 +12,7 @@ name: Release
 # The version in Cargo.toml is always the plain X.Y.Z (no `-rc.N` suffix in Cargo.toml): the
 # tag minus an optional `-rc<N>` must equal it, otherwise the workflow fails before building.
 #
-# This workflow runs on GitHub-hosted runners only. The self-hosted runner is for pull
-# request CI (ci.yml) and must never run tag or release jobs.
+# This workflow runs on GitHub-hosted runners only. CI (ci.yml) is GitHub-hosted too.
 
 on:
   push:

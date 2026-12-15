@@ -524,12 +524,12 @@ mod tests {
         let dir = tmp("as");
         let claude = sample(&dir);
         let mut o = opts(&dir, claude.clone(), &["docs"]);
-        o.as_name = Some("docs-corp".into());
+        o.as_name = Some("docs-work".into());
         let out = run(&o).unwrap();
-        assert!(out.contains("imported docs-corp"), "{out}");
+        assert!(out.contains("imported docs-work"), "{out}");
         let cfg: Config =
             serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
-        assert!(cfg.servers.contains_key("docs-corp"));
+        assert!(cfg.servers.contains_key("docs-work"));
         assert!(!cfg.servers.contains_key("docs"));
         let mut two = opts(&dir, claude.clone(), &["docs", "local-one"]);
         two.as_name = Some("x".into());
@@ -545,27 +545,27 @@ mod tests {
         let dir = tmp("profile");
         let claude = sample(&dir);
         let mut o = opts(&dir, claude.clone(), &["docs"]);
-        o.profile = Some("corp".into());
+        o.profile = Some("work".into());
         let out = run(&o).unwrap();
-        assert!(out.contains("created profile corp"), "{out}");
+        assert!(out.contains("created profile work"), "{out}");
         let canon = std::fs::canonicalize(dir.join("proj"))
             .unwrap()
             .display()
             .to_string();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
-        assert_eq!(v["profiles"]["corp"]["servers"], json!(["docs"]));
-        assert_eq!(v["profiles"]["corp"]["projects"], json!([canon]));
+        assert_eq!(v["profiles"]["work"]["servers"], json!(["docs"]));
+        assert_eq!(v["profiles"]["work"]["projects"], json!([canon]));
         let mut o2 = opts(&dir, claude, &["local-one"]);
-        o2.profile = Some("corp".into());
+        o2.profile = Some("work".into());
         let out = run(&o2).unwrap();
-        assert!(out.contains("extended profile corp"), "{out}");
+        assert!(out.contains("extended profile work"), "{out}");
         assert!(out.contains("already listed"), "{out}");
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&o.config).unwrap()).unwrap();
         assert_eq!(
-            v["profiles"]["corp"]["servers"],
+            v["profiles"]["work"]["servers"],
             json!(["docs", "local-one"])
         );
-        assert_eq!(v["profiles"]["corp"]["projects"], json!([canon]));
+        assert_eq!(v["profiles"]["work"]["projects"], json!([canon]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

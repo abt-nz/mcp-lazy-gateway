@@ -1,38 +1,30 @@
 name: CI
 
-run-name: CI ${{ github.event.inputs.mode || 'gate' }} · ${{ github.head_ref || github.ref_name }}
+run-name: CI · ${{ github.head_ref || github.ref_name }}
 
 on:
   pull_request:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "changed or gate"
-        type: choice
-        options: [changed, gate]
-        default: changed
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   ci:
-    # Never run fork PR code on the self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, mcp-lazy-gateway-ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - name: CI gate
-        if: github.event_name != 'workflow_dispatch'
-        run: ci-slots run --class gate -- ./scripts/ci.sh gate
-      - name: CI changed
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'changed'
-        run: ci-slots run --class changed -- ./scripts/ci.sh changed
-      - name: CI gate (manual)
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'gate'
-        run: ci-slots run --class gate -- ./scripts/ci.sh gate
+        run: ./scripts/ci.sh gate

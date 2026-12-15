@@ -64,7 +64,7 @@ struct Tree {
 impl Tree {
     fn new(tag: &str) -> Self {
         let root = TmpDir::new(tag);
-        for d in ["p/corp/sub/deeper", "p/corp2/x", "elsewhere"] {
+        for d in ["p/work/sub/deeper", "p/work2/x", "elsewhere"] {
             std::fs::create_dir_all(root.path(d)).unwrap();
         }
         Self { root }
@@ -82,9 +82,9 @@ fn profiled(t: &Tree) -> Value {
         "servers": servers(),
         "common": ["c"],
         "profiles": {
-            "corp": {"servers": ["a"], "projects": [t.dir("p/corp").display().to_string()]},
-            "corp2": {"servers": ["b"], "projects": [t.dir("p/corp2").display().to_string()]},
-            "deep": {"servers": ["docs"], "projects": [t.dir("p/corp/sub").display().to_string()]}
+            "work": {"servers": ["a"], "projects": [t.dir("p/work").display().to_string()]},
+            "work2": {"servers": ["b"], "projects": [t.dir("p/work2").display().to_string()]},
+            "deep": {"servers": ["docs"], "projects": [t.dir("p/work/sub").display().to_string()]}
         }
     })
 }
@@ -97,20 +97,20 @@ fn start(t: &Tree, flag: Option<&str>, cwd: &Path) -> Reloader {
 fn cwd_match_is_component_wise() {
     let t = Tree::new("p7-comp");
     write_cfg(&t.cfg(), &profiled(&t));
-    let r = start(&t, None, &t.dir("p/corp2/x"));
+    let r = start(&t, None, &t.dir("p/work2/x"));
     let snap = r.snapshot();
     assert_eq!(
         snap.profile.as_deref(),
-        Some("corp2"),
-        "not corp: /p/corp is no prefix of /p/corp2"
+        Some("work2"),
+        "not work: /p/work is no prefix of /p/work2"
     );
     assert_eq!(snap.selected_by, SelectedBy::Cwd);
     assert_eq!(snap.visible_server_names(), vec!["c", "b"]);
-    let r = start(&t, None, &t.dir("p/corp"));
-    assert_eq!(r.snapshot().profile.as_deref(), Some("corp"));
+    let r = start(&t, None, &t.dir("p/work"));
+    assert_eq!(r.snapshot().profile.as_deref(), Some("work"));
     assert_eq!(
         r.snapshot().matched_project.as_deref(),
-        Some(t.dir("p/corp").display().to_string().as_str())
+        Some(t.dir("p/work").display().to_string().as_str())
     );
 }
 
@@ -118,7 +118,7 @@ fn cwd_match_is_component_wise() {
 fn longest_match_wins_and_no_match_is_common_only() {
     let t = Tree::new("p7-long");
     write_cfg(&t.cfg(), &profiled(&t));
-    let r = start(&t, None, &t.dir("p/corp/sub/deeper"));
+    let r = start(&t, None, &t.dir("p/work/sub/deeper"));
     assert_eq!(r.snapshot().profile.as_deref(), Some("deep"));
     assert_eq!(r.snapshot().visible_server_names(), vec!["c", "docs"]);
     let r = start(&t, None, &t.dir("elsewhere"));
@@ -128,8 +128,8 @@ fn longest_match_wins_and_no_match_is_common_only() {
     assert_eq!(snap.visible_server_names(), vec!["c"]);
     assert!(!snap.is_allowed("a", "x"));
     // the flag beats the working directory
-    let r = start(&t, Some("corp2"), &t.dir("p/corp/sub"));
-    assert_eq!(r.snapshot().profile.as_deref(), Some("corp2"));
+    let r = start(&t, Some("work2"), &t.dir("p/work/sub"));
+    assert_eq!(r.snapshot().profile.as_deref(), Some("work2"));
     assert_eq!(r.snapshot().selected_by, SelectedBy::Flag);
     // an unknown flag is still an error
     assert!(Reloader::start(t.cfg(), Some("nope"), None).is_err());
@@ -139,19 +139,19 @@ fn longest_match_wins_and_no_match_is_common_only() {
 fn symlinked_cwd_and_symlinked_project_match() {
     let t = Tree::new("p7-link");
     write_cfg(&t.cfg(), &profiled(&t));
-    let link = t.dir("link-to-corp");
-    symlink(t.dir("p/corp"), &link).unwrap();
+    let link = t.dir("link-to-work");
+    symlink(t.dir("p/work"), &link).unwrap();
     let r = start(&t, None, &link.join("sub/.."));
-    assert_eq!(r.snapshot().profile.as_deref(), Some("corp"));
+    assert_eq!(r.snapshot().profile.as_deref(), Some("work"));
     // a project written through a symlink matches the real directory
     let mut v = profiled(&t);
-    v["profiles"]["corp"]["projects"] = json!([link.display().to_string()]);
+    v["profiles"]["work"]["projects"] = json!([link.display().to_string()]);
     write_cfg(&t.cfg(), &v);
-    let r = start(&t, None, &t.dir("p/corp"));
-    assert_eq!(r.snapshot().profile.as_deref(), Some("corp"));
+    let r = start(&t, None, &t.dir("p/work"));
+    assert_eq!(r.snapshot().profile.as_deref(), Some("work"));
     // a project that does not exist is matched lexically
     let mut v = profiled(&t);
-    v["profiles"]["corp"]["projects"] = json!(["/nonexistent-mlg-pr7/q/./r/../r"]);
+    v["profiles"]["work"]["projects"] = json!(["/nonexistent-mlg-pr7/q/./r/../r"]);
     write_cfg(&t.cfg(), &v);
     let sel = config::select_profile(
         &config::parse_config(&std::fs::read_to_string(t.cfg()).unwrap(), "t").unwrap(),
@@ -159,22 +159,22 @@ fn symlinked_cwd_and_symlinked_project_match() {
         Some(Path::new("/nonexistent-mlg-pr7/q/r/s")),
     )
     .unwrap();
-    assert_eq!(sel.profile.as_deref(), Some("corp"));
+    assert_eq!(sel.profile.as_deref(), Some("work"));
 }
 
 #[test]
 fn the_same_project_in_two_profiles_is_a_config_error() {
     let t = Tree::new("p7-dup");
     let mut v = profiled(&t);
-    v["profiles"]["corp2"]["projects"] = json!([t.dir("p/corp/").display().to_string()]);
+    v["profiles"]["work2"]["projects"] = json!([t.dir("p/work/").display().to_string()]);
     write_cfg(&t.cfg(), &v);
     let e = config::load(&t.cfg(), None).unwrap_err().to_string();
     assert!(e.contains("one profile"), "{e}");
     // the same directory through a symlink is the same project
     let link = t.dir("alias");
-    symlink(t.dir("p/corp"), &link).unwrap();
+    symlink(t.dir("p/work"), &link).unwrap();
     let mut v = profiled(&t);
-    v["profiles"]["corp2"]["projects"] = json!([link.display().to_string()]);
+    v["profiles"]["work2"]["projects"] = json!([link.display().to_string()]);
     write_cfg(&t.cfg(), &v);
     assert!(config::load(&t.cfg(), None).is_err());
     // an unknown server in common
@@ -201,14 +201,14 @@ fn no_profiles_and_no_common_still_shows_every_server() {
 fn the_profile_is_pinned_across_reloads() {
     let t = Tree::new("p7-pin");
     write_cfg(&t.cfg(), &profiled(&t));
-    let r = start(&t, None, &t.dir("p/corp"));
-    assert_eq!(r.snapshot().profile.as_deref(), Some("corp"));
+    let r = start(&t, None, &t.dir("p/work"));
+    assert_eq!(r.snapshot().profile.as_deref(), Some("work"));
     // move the project to another profile: a reload does not select again
     let mut v = profiled(&t);
-    v["profiles"]["corp"]["projects"] = json!([]);
-    v["profiles"]["corp2"]["projects"] = json!([
-        t.dir("p/corp2").display().to_string(),
-        t.dir("p/corp").display().to_string()
+    v["profiles"]["work"]["projects"] = json!([]);
+    v["profiles"]["work2"]["projects"] = json!([
+        t.dir("p/work2").display().to_string(),
+        t.dir("p/work").display().to_string()
     ]);
     std::thread::sleep(Duration::from_millis(20));
     write_cfg(&t.cfg(), &v);
@@ -217,19 +217,19 @@ fn the_profile_is_pinned_across_reloads() {
         Reload::Reloaded(_)
     ));
     let snap = r.snapshot();
-    assert_eq!(snap.profile.as_deref(), Some("corp"));
+    assert_eq!(snap.profile.as_deref(), Some("work"));
     assert_eq!(snap.selected_by, SelectedBy::Cwd);
     // the pinned profile vanishes: the reload is rejected, the old config stays
     let mut v = profiled(&t);
-    v["profiles"].as_object_mut().unwrap().remove("corp");
+    v["profiles"].as_object_mut().unwrap().remove("work");
     std::thread::sleep(Duration::from_millis(20));
     write_cfg(&t.cfg(), &v);
     assert!(r.reload_if_changed().is_err());
-    assert_eq!(r.snapshot().profile.as_deref(), Some("corp"));
+    assert_eq!(r.snapshot().profile.as_deref(), Some("work"));
 
     // no profile at startup stays no profile even if a later file would match
     write_cfg(&t.cfg(), &json!({"servers": servers(), "common": ["c"]}));
-    let r = start(&t, None, &t.dir("p/corp"));
+    let r = start(&t, None, &t.dir("p/work"));
     assert_eq!(r.snapshot().profile, None);
     std::thread::sleep(Duration::from_millis(20));
     write_cfg(&t.cfg(), &profiled(&t));
@@ -246,7 +246,7 @@ fn the_binary_selects_by_cwd_and_records_it_in_the_genesis() {
     let t = Tree::new("p7-bin");
     write_cfg(&t.cfg(), &profiled(&t));
     let link = t.dir("link");
-    symlink(t.dir("p/corp/sub"), &link).unwrap();
+    symlink(t.dir("p/work/sub"), &link).unwrap();
     let state = t.dir("state");
     let mut child = Command::new(BIN)
         .args([
@@ -287,7 +287,7 @@ fn the_binary_selects_by_cwd_and_records_it_in_the_genesis() {
     assert_eq!(g["data"]["selected_by"], "cwd");
     assert_eq!(
         g["data"]["matched_project"],
-        json!(t.dir("p/corp/sub").display().to_string())
+        json!(t.dir("p/work/sub").display().to_string())
     );
 }
 
@@ -536,7 +536,7 @@ fn an_edit_waits_for_the_lock() {
 #[test]
 fn import_claude_as_and_profile() {
     let d = TmpDir::new("p7-import");
-    let project = d.path("work/corp");
+    let project = d.path("projects/work");
     std::fs::create_dir_all(&project).unwrap();
     let claude = d.path("claude.json");
     std::fs::write(
@@ -565,20 +565,20 @@ fn import_claude_as_and_profile() {
         "--server",
         "sessions",
         "--as",
-        "sessions-corp",
+        "sessions-work",
         "--profile",
-        "corp",
+        "work",
     ]);
     assert!(o.status.success(), "{}", s(&o.stderr));
     let v = read_json(&target);
-    assert_eq!(v["servers"]["sessions-corp"]["allow"], json!(["*"]));
+    assert_eq!(v["servers"]["sessions-work"]["allow"], json!(["*"]));
     assert!(v["servers"].get("sessions").is_none());
-    assert_eq!(v["profiles"]["corp"]["servers"], json!(["sessions-corp"]));
-    assert_eq!(v["profiles"]["corp"]["projects"], json!([canon(&project)]));
+    assert_eq!(v["profiles"]["work"]["servers"], json!(["sessions-work"]));
+    assert_eq!(v["profiles"]["work"]["projects"], json!([canon(&project)]));
     // the gateway started in that project selects the profile
     let r = Reloader::start(target.clone(), None, Some(&project)).unwrap();
-    assert_eq!(r.snapshot().profile.as_deref(), Some("corp"));
-    assert_eq!(r.snapshot().visible_server_names(), vec!["sessions-corp"]);
+    assert_eq!(r.snapshot().profile.as_deref(), Some("work"));
+    assert_eq!(r.snapshot().visible_server_names(), vec!["sessions-work"]);
 
     // --as needs exactly one --server; --prod is gone
     let o = run(&["--server", "sessions", "other", "--as", "x"]);
