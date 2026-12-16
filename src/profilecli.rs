@@ -16,7 +16,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use crate::audit::{self, FileAudit};
-use crate::config::{self, Config, Profile};
+use crate::config::{self, Config, LoadOptions, Profile};
 use crate::hash::sha256_hex;
 use crate::import::write_atomic;
 use crate::log::ProfileLog;
@@ -108,9 +108,14 @@ fn canonical_dir(dir: &Path) -> Result<String, String> {
 
 /// Run a `profile` / `common` command. `Ok` is the text for stdout, `Err` the message for
 /// stderr.
-pub fn run(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<String, String> {
+pub fn run(
+    config_path: &Path,
+    state_dir: &Path,
+    op: &ProfileOp,
+    opts: LoadOptions,
+) -> Result<String, String> {
     if let ProfileOp::Show(name) = op {
-        let (_, cfg) = load(config_path)?;
+        let (_, cfg) = load(config_path, opts)?;
         let sc = scrubber_for(&cfg);
         let mut out = String::new();
         match name {
@@ -133,7 +138,7 @@ pub fn run(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<Strin
         }
         return Ok(sc.scrub(&out));
     }
-    edit(config_path, state_dir, op)
+    edit(config_path, state_dir, op, opts)
 }
 
 /// What an operation did to the raw JSON.
@@ -193,7 +198,12 @@ fn check_names(verb: &str, names: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn edit(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<String, String> {
+fn edit(
+    config_path: &Path,
+    state_dir: &Path,
+    op: &ProfileOp,
+    opts: LoadOptions,
+) -> Result<String, String> {
     let (cmd, verb) = op_name(op);
     let target = target(op).to_string();
     match op {
@@ -217,7 +227,7 @@ fn edit(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<String, 
     };
 
     let _lock = Lock::take(config_path)?;
-    let (text, cfg) = load(config_path)?;
+    let (text, cfg) = load(config_path, opts)?;
     let sc = scrubber_for(&cfg);
     let is_common = cmd == "common";
     if !is_common && !matches!(op, ProfileOp::Create(_)) && !cfg.profiles.contains_key(&target) {
@@ -235,7 +245,7 @@ fn edit(config_path: &Path, state_dir: &Path, op: &ProfileOp) -> Result<String, 
 
     let mut new_text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     new_text.push('\n');
-    let new_cfg = config::parse_config(&new_text, &config_path.display().to_string())
+    let new_cfg = config::parse_config(&new_text, &config_path.display().to_string(), opts)
         .map_err(|e| sc.scrub(&format!("the result would not load: {e}; nothing changed")))?;
 
     let before = if is_common {
@@ -649,7 +659,7 @@ mod tests {
 
     impl Fx {
         fn run(&self, op: ProfileOp) -> String {
-            run(&self.cfg, &self.state, &op).unwrap()
+            run(&self.cfg, &self.state, &op, LoadOptions::default()).unwrap()
         }
         /// The `profile-edit` records, in order.
         fn edits(&self) -> Vec<Value> {
@@ -720,7 +730,9 @@ mod tests {
 
     #[test]
     fn flip_function_covers_all_transitions() {
-        let parse = |v: Value| config::parse_config(&v.to_string(), "t").unwrap();
+        let parse =
+            |v: Value| config::parse_config(&v.to_string(), "t", LoadOptions::default()).unwrap();
+
         let off = parse(json!({"servers": servers(), "common": ["alpha"]}));
         let on = parse(json!({"servers": servers()}));
         assert_eq!(fallback_flip(&off, &on), Some(Flip::Widened));

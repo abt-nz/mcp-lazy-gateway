@@ -891,6 +891,7 @@ async fn registry_old_snapshot_call_does_not_retire_the_new_generation() {
                     inode,
                 },
                 "t",
+                config::LoadOptions::default(),
             )
             .unwrap(),
         )

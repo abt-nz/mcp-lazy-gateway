@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use mcp_lazy_gateway::audit::{self, AuditSink, Event, FileAudit, RecordingAudit};
 use mcp_lazy_gateway::child::ConnSpec;
-use mcp_lazy_gateway::config::{self, AuthKind};
+use mcp_lazy_gateway::config::{self, AuthKind, LoadOptions};
 use mcp_lazy_gateway::log::ProfileLog;
 use mcp_lazy_gateway::oauth::store::{self, Lock, Tokens};
 use mcp_lazy_gateway::oauth::urls::{
@@ -508,9 +508,22 @@ async fn t_u7_second_lock_times_out_until_the_first_is_dropped() {
 
 // ----- T-U8 config -----------------------------------------------------------------------
 
-fn parse(server: Value) -> Result<config::Config, String> {
+fn parse_with(server: Value, opts: LoadOptions) -> Result<config::Config, String> {
     let text = json!({"servers": {"s": server}}).to_string();
-    config::parse_config(&text, "servers.json").map_err(|e| e.to_string())
+    config::parse_config(&text, "servers.json", opts).map_err(|e| e.to_string())
+}
+
+/// The strict default: http is refused for oauth, even for a loopback IP literal.
+fn parse(server: Value) -> Result<config::Config, String> {
+    parse_with(server, LoadOptions::default())
+}
+
+/// The loader with the explicit test option: http to a loopback IP literal is accepted.
+fn parse_loopback(server: Value) -> Result<config::Config, String> {
+    let opts = LoadOptions {
+        allow_loopback_http: true,
+    };
+    parse_with(server, opts)
 }
 
 fn oauth_server(extra: Value) -> Value {
@@ -539,7 +552,9 @@ fn t_u8_a_valid_entry_parses() {
     );
     assert_eq!(o.client_id.as_deref(), Some("static-1"));
     assert!(parse(oauth_server(json!({}))).is_ok());
-    assert!(parse(oauth_server(json!({"url": "http://127.0.0.1:8080/mcp"}))).is_ok());
+    // http to a loopback IP literal needs the explicit loader option
+    assert!(parse(oauth_server(json!({"url": "http://127.0.0.1:8080/mcp"}))).is_err());
+    assert!(parse_loopback(oauth_server(json!({"url": "http://127.0.0.1:8080/mcp"}))).is_ok());
 }
 
 #[test]
@@ -579,11 +594,19 @@ fn t_u8_authorization_header_conflicts() {
 }
 
 #[test]
-fn t_u8_url_must_be_https_or_loopback_ip_http() {
-    assert!(parse(oauth_server(json!({"url": "http://example.com/mcp"}))).is_err());
-    assert!(parse(oauth_server(json!({"url": "http://localhost:8080/mcp"}))).is_err());
-    assert!(parse(oauth_server(json!({"url": "http://10.0.0.1/mcp"}))).is_err());
-    assert!(parse(oauth_server(json!({"url": "http://[::1]:8080/mcp"}))).is_ok());
+fn t_u8_url_must_be_https_or_loopback_ip_http_with_the_loader_option() {
+    for url in [
+        "http://example.com/mcp",
+        "http://localhost:8080/mcp",
+        "http://10.0.0.1/mcp",
+        "http://[::1]:8080/mcp",
+    ] {
+        assert!(parse(oauth_server(json!({"url": url}))).is_err(), "{url}");
+    }
+    assert!(parse_loopback(oauth_server(json!({"url": "http://example.com/mcp"}))).is_err());
+    assert!(parse_loopback(oauth_server(json!({"url": "http://localhost:8080/mcp"}))).is_err());
+    assert!(parse_loopback(oauth_server(json!({"url": "http://10.0.0.1/mcp"}))).is_err());
+    assert!(parse_loopback(oauth_server(json!({"url": "http://[::1]:8080/mcp"}))).is_ok());
 }
 
 #[test]
@@ -594,7 +617,7 @@ fn t_u8_url_with_query_or_fragment_is_refused() {
         "https://mcp.example.com/mcp#frag",
         "http://127.0.0.1:8080/mcp?x=1",
     ] {
-        let e = parse(oauth_server(json!({"url": url}))).unwrap_err();
+        let e = parse_loopback(oauth_server(json!({"url": url}))).unwrap_err();
         assert!(
             e.contains("must not have a query or fragment"),
             "{url}: {e}"

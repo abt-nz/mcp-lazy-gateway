@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, LoadOptions};
 use crate::scrub::Scrubber;
 
 /// Largest Claude config file that is read.
@@ -42,6 +42,8 @@ pub struct ImportOpts {
     pub as_name: Option<String>,
     /// Create or extend this profile with the servers and the canonical project path.
     pub profile: Option<String>,
+    /// How the resulting config is validated (it must load with the gateway's own loader).
+    pub load: LoadOptions,
 }
 
 #[derive(Debug)]
@@ -439,7 +441,7 @@ pub fn run(opts: &ImportOpts) -> Result<String, String> {
     // The result must load with the gateway's own loader before it replaces the file.
     let cfg: Config = serde_json::from_str(&text)
         .map_err(|e| scrubber.scrub(&config::redact_serde_message(&e.to_string())))?;
-    cfg.validate()
+    cfg.validate(opts.load)
         .map_err(|e| scrubber.scrub(&format!("the result would not load: {e}")))?;
 
     write_atomic(&opts.config, &text).map_err(|e| scrubber.scrub(&e))?;
@@ -492,6 +494,7 @@ mod tests {
             force: false,
             as_name: None,
             profile: None,
+            load: LoadOptions::default(),
         }
     }
 
@@ -590,7 +593,7 @@ mod tests {
             & 0o777;
         assert_eq!(cmode, 0o700);
         let cfg: Config = serde_json::from_str(&text).unwrap();
-        cfg.validate().unwrap();
+        cfg.validate(LoadOptions::default()).unwrap();
         assert_eq!(cfg.servers["docs"].allow, Some(vec!["*".to_string()]));
         assert!(!cfg.servers["docs"].prod);
         assert!(

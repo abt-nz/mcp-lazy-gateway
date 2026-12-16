@@ -135,7 +135,7 @@ impl Registry {
 mod tests {
     use super::*;
     use crate::child::Knobs;
-    use crate::config::{parse_snapshot, ChangeKey};
+    use crate::config::{parse_snapshot, ChangeKey, LoadOptions};
     use crate::log::ProfileLog;
     use crate::scrub::Scrubber;
 
@@ -147,7 +147,8 @@ mod tests {
             size: 0,
             inode,
         };
-        Arc::new(parse_snapshot(&text, None, key, "test").unwrap())
+        let opts = LoadOptions::default();
+        Arc::new(parse_snapshot(&text, None, key, "test", opts).unwrap())
     }
 
     fn registry() -> Registry {

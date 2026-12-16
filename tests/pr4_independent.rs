@@ -51,6 +51,7 @@ fn snap(url: &str, allow: &str, inode: u64) -> Arc<config::Snapshot> {
                 inode,
             },
             "t",
+            config::LoadOptions::default(),
         )
         .unwrap(),
     )
@@ -95,6 +96,7 @@ async fn nit_a_a_false_still_current_changes_nothing() {
                 inode: 9,
             },
             "t",
+            config::LoadOptions::default(),
         )
         .unwrap(),
     );
@@ -597,7 +599,7 @@ fn no_internal_addresses_in_public_files() {
 
 #[test]
 fn publish_metadata_and_version() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.4.0");
     assert_eq!(env!("CARGO_PKG_LICENSE"), "MIT");
     assert!(!env!("CARGO_PKG_DESCRIPTION").is_empty());
     assert!(env!("CARGO_PKG_REPOSITORY").starts_with("https://github.com/"));

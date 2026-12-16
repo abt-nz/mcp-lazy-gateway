@@ -7,6 +7,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+### Security
+
+- `--config` and `--state-dir` were accepted after a subcommand, so `mcp-lazy-gateway policy deny srv x --config
+  /other.json` matched a Claude Code allow rule such as `Bash(mcp-lazy-gateway policy deny:*)` and ran without a
+  prompt on another file. The flags are now accepted only before the subcommand (see Changed).
+
+### Changed
+
+- **Breaking:** `--config` and `--state-dir` go before the subcommand, for every subcommand:
+  `mcp-lazy-gateway --config PATH policy deny srv x`. After a subcommand they are an error. This includes
+  `import-claude`: `mcp-lazy-gateway --config PATH import-claude ...` (it used to take `--config` after
+  `import-claude`). `--profile` is unchanged, and `import-claude` keeps its own `--profile`.
+- **Breaking:** the url of a server with `"auth": "oauth"` must be `https://`, and this is checked when the config
+  is loaded. `http://` is refused, also for a loopback IP literal (the test switch
+  `MCP_LAZY_GATEWAY_TEST_OAUTH_HTTP_LOOPBACK` still allows loopback http, for tests only). The error is
+  `invalid config: server "<name>": with "auth": "oauth" https is required: the url must start with https://`.
+- README: the Claude Code `allow` rule prefixes now hold (they cannot be followed by `--config` or `--state-dir`);
+  this needs 0.4.0 or newer.
+
+### Fixed
+
+- The `import-claude` help said "(empty allow list)"; new servers get `allow: ["*"]`.
+- The `--config` and `--state-dir` help says that the flags go before the subcommand.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

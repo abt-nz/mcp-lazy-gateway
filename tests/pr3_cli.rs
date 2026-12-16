@@ -94,6 +94,8 @@ fn import_claude_writes_a_loadable_config_and_prints_only_names_and_hosts() {
     let (claude, project) = claude_fixture(&dir);
     let target = dir.path("config/servers.json");
     let o = run(&[
+        "--config",
+        &target.display().to_string(),
         "import-claude",
         "--claude-config",
         &claude.display().to_string(),
@@ -101,8 +103,6 @@ fn import_claude_writes_a_loadable_config_and_prints_only_names_and_hosts() {
         &project.display().to_string(),
         "--server",
         "docs",
-        "--config",
-        &target.display().to_string(),
     ]);
     let (out, err) = (s(&o.stdout), s(&o.stderr));
     assert!(o.status.success(), "{err}");
@@ -129,6 +129,8 @@ fn import_claude_writes_a_loadable_config_and_prints_only_names_and_hosts() {
     // the same name again is refused without --force and the file is untouched
     let before = std::fs::read_to_string(&target).unwrap();
     let args = [
+        "--config",
+        &target.display().to_string(),
         "import-claude",
         "--claude-config",
         &claude.display().to_string(),
@@ -136,8 +138,6 @@ fn import_claude_writes_a_loadable_config_and_prints_only_names_and_hosts() {
         &project.display().to_string(),
         "--server",
         "docs",
-        "--config",
-        &target.display().to_string(),
     ];
     let o = run(&args);
     assert!(!o.status.success());
@@ -161,6 +161,8 @@ fn import_claude_refuses_stdio_unexpanded_variables_and_unknown_names() {
         ("missing", "available"),
     ] {
         let o = run(&[
+            "--config",
+            &target.display().to_string(),
             "import-claude",
             "--claude-config",
             &claude.display().to_string(),
@@ -168,8 +170,6 @@ fn import_claude_refuses_stdio_unexpanded_variables_and_unknown_names() {
             &project.display().to_string(),
             "--server",
             name,
-            "--config",
-            &target.display().to_string(),
         ]);
         assert!(!o.status.success(), "{name}");
         let err = s(&o.stderr);

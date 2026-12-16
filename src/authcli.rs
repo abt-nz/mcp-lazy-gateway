@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use crate::audit::{self, FileAudit, NoopAudit};
-use crate::config::{self, Config, ServerConfig};
+use crate::config::{self, Config, LoadOptions, ServerConfig};
 use crate::hash::sha256_hex;
 use crate::import::write_atomic;
 use crate::log::ProfileLog;
@@ -172,6 +172,14 @@ fn status_line(name: &str, st: &oauth::AuthStatus) -> String {
     }
 }
 
+/// The loader options of an `auth` command: loopback http for OAuth servers exactly when the
+/// OAuth client accepts it (the test switch).
+fn load_opts(env: &OAuthEnv) -> LoadOptions {
+    LoadOptions {
+        allow_loopback_http: env.insecure_loopback,
+    }
+}
+
 /// Run an `auth` command. `Ok` is the text for stdout, `Err` the message for stderr.
 pub async fn run(
     config: &Path,
@@ -198,7 +206,7 @@ fn status(
     env: &OAuthEnv,
     name: Option<&str>,
 ) -> Result<String, String> {
-    let (_, cfg) = policycli::load(config)?;
+    let (_, cfg) = policycli::load(config, load_opts(env))?;
     let sc = policycli::scrubber_for(&cfg);
     let mut out = format!("state dir: {}\n", state_dir.display());
     match name {
@@ -226,7 +234,7 @@ async fn login(
     env: OAuthEnv,
     name: &str,
 ) -> Result<String, String> {
-    let (text, cfg) = policycli::load(config)?;
+    let (text, cfg) = policycli::load(config, load_opts(&env))?;
     let srv = oauth_server(name, &cfg)?;
     let sc = Arc::new(policycli::scrubber_for(&cfg));
     let log = Arc::new(ProfileLog::discard(sc.clone()));
@@ -312,7 +320,7 @@ async fn complete(
     };
     // The config is not needed to complete a login; it only feeds the audit genesis and
     // the scrubber when it loads.
-    let (text, sc) = match policycli::load(config) {
+    let (text, sc) = match policycli::load(config, load_opts(env)) {
         Ok((t, cfg)) => (t, policycli::scrubber_for(&cfg)),
         Err(_) => (String::new(), Scrubber::new()),
     };
@@ -381,7 +389,7 @@ async fn logout(
     name: &str,
     forget_client: bool,
 ) -> Result<String, String> {
-    let (text, cfg) = policycli::load(config)?;
+    let (text, cfg) = policycli::load(config, load_opts(env))?;
     match cfg.servers.get(name) {
         Some(s) if s.auth.is_none() => {
             return Err(format!("server {name} has no \"auth\": \"oauth\""));
@@ -418,7 +426,12 @@ async fn logout(
 }
 
 /// Run `server add`: add an http server entry to servers.json.
-pub fn server_add(config: &Path, state_dir: &Path, a: &ServerAddArgs) -> Result<String, String> {
+pub fn server_add(
+    config: &Path,
+    state_dir: &Path,
+    a: &ServerAddArgs,
+    load: LoadOptions,
+) -> Result<String, String> {
     if !config::valid_name(&a.name) {
         return Err("name must match ^[a-z0-9][a-z0-9_-]{0,63}$".into());
     }
@@ -491,7 +504,7 @@ pub fn server_add(config: &Path, state_dir: &Path, a: &ServerAddArgs) -> Result<
     let mut new_text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     new_text.push('\n');
     let sc = Arc::new(Scrubber::new());
-    let cfg = config::parse_config(&new_text, &config.display().to_string())
+    let cfg = config::parse_config(&new_text, &config.display().to_string(), load)
         .map_err(|e| sc.scrub(&format!("the result would not load: {e}")))?;
     let host = cfg.servers[&a.name]
         .url

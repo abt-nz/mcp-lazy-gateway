@@ -10,7 +10,7 @@ Why: registering ten MCP servers directly puts hundreds of tool schemas into eve
 or not they are used. With the gateway the context footprint is constant (four short tool definitions), the
 model asks for tool lists and schemas when it needs them, and you decide per tool what it may run.
 
-Status: v1. Linux and macOS only (Windows is not supported).
+Status: version 0.4. Linux and macOS only (Windows is not supported).
 
 ## Contents
 
@@ -46,13 +46,15 @@ Pick one.
   `macos-aarch64`.
 - **From source** (Rust 1.88 or newer):
   `cargo install --git https://github.com/abt-nz/mcp-lazy-gateway --locked`
-- **crates.io**, once the first final release is published: `cargo install mcp-lazy-gateway --locked`
+- **crates.io**: `cargo install mcp-lazy-gateway --locked`
 
 The build uses rustls, there is no OpenSSL. HTTPS certificates are checked against the system trust store, so
 the usual CA certificates must be installed on the machine.
 
 Subcommands: `mcp-lazy-gateway [--config PATH] [--profile NAME] [--state-dir DIR]` runs the server on stdio;
-`policy`, `profile`, `common`, `import-claude` and `audit-verify` are described below.
+`policy`, `profile`, `common`, `auth`, `server`, `import-claude` and `audit-verify` are described below.
+`--config` and `--state-dir` are accepted only before the subcommand (`mcp-lazy-gateway --config PATH policy show`);
+after it they are an error.
 
 ## Configuration
 
@@ -248,9 +250,13 @@ what keeps a model from widening its own rights is Claude Code's permission sett
 
 The `ask` rules come in two forms: the second covers global flags before the subcommand
 (`mcp-lazy-gateway --config ... policy undeny ...`), so a leading option cannot skip the prompt. The `allow`
-rules have no such form on purpose: Claude Code warns that a `*` there allows any option, and `--state-dir`
-would move the audit record out of the main feed while `--config` would edit another file unasked. Calls with
-global flags then prompt, or go through the auto mode check. Checked with Claude Code in auto mode: **without** an `ask`
+rules have no such form on purpose: a `*` there would allow any option, and `--state-dir` would move the audit
+record out of the main feed while `--config` would edit another file unasked. Calls with global flags before the
+subcommand then prompt, or go through the auto mode check. Since the gateway accepts `--config` and `--state-dir`
+only before the subcommand, an `allow` rule with the prefix `mcp-lazy-gateway policy deny` cannot be followed by
+either flag (`mcp-lazy-gateway policy deny srv x --config /other.json` is an error, not a bypass of the rule).
+This needs `mcp-lazy-gateway` 0.4.0 or newer; older versions accepted both flags after the subcommand, so the
+`allow` rules above did not hold for them. Checked with Claude Code in auto mode: **without** an `ask`
 rule, auto mode ran `policy undeny` with no prompt; **with** the rules above it asked the operator first. If you
 want the widening commands to be yours only, put them under `deny` instead and run them yourself.
 
@@ -363,7 +369,7 @@ then the `scopes_supported` of its metadata, then none. `client_id` names a clie
 client, no secret) and skips dynamic registration. `redirect_uri` replaces the default
 `http://localhost:47613/callback/<server>` (the path names the server; the same URL with the IPv4 loopback
 literal in place of `localhost` is tried when the authorization server refuses `localhost`); it must be `http://` with `localhost`, the IPv4
-loopback address or `[::1]`, an explicit port and no query, and is used exactly as configured. The `url` must be `https://` (or `http://` with a loopback IP literal) and have no query or fragment.
+loopback address or `[::1]`, an explicit port and no query, and is used exactly as configured. The `url` must be `https://` (plain `http://` is refused when the config is loaded, even for a loopback address) and have no query or fragment.
 
 ### Adding and logging in
 
@@ -702,13 +708,13 @@ Connection and header-command errors end with `see mcp_log(server="<name>")`.
 ## import-claude
 
 ```
-mcp-lazy-gateway import-claude --claude-config ~/.claude.json --project <dir> --server <name>... [--as <name>] [--profile <profile>] [--config <servers.json>] [--force]
+mcp-lazy-gateway [--config <servers.json>] import-claude --claude-config ~/.claude.json --project <dir> --server <name>... [--as <name>] [--profile <profile>] [--force]
 ```
 
 Reads three places, in increasing precedence: top-level `mcpServers` of the Claude config (user scope),
 `<project>/.mcp.json` if present (project scope), and `projects.<project dir>.mcpServers` of the Claude config
 (local scope). It copies the url and static headers of `type: http` / `streamable-http` entries into the
-`servers` section of `~/.config/mcp-lazy-gateway/servers.json` (or `--config`; created 0600 if missing).
+`servers` section of `~/.config/mcp-lazy-gateway/servers.json` (or the file given with `--config` before the subcommand; created 0600 if missing).
 
 - New servers get **`allow: ["*"]`**: every tool is usable at once; narrow it with `policy deny` if needed. Set
   `prod: true` by hand to label a production server.
@@ -787,7 +793,7 @@ tools do; the gateway limits which tools run, not what they do.
 
 ## Releasing
 
-For maintainers. The version in `Cargo.toml` is the plain `X.Y.Z` (currently `0.3.0`). Tags:
+For maintainers. The version in `Cargo.toml` is the plain `X.Y.Z` (currently `0.4.0`). Tags:
 
 - `vX.Y.Z-rcN` (for example `v0.1.0-rc1`): builds the binaries and creates a GitHub **pre-release**.
 - `vX.Y.Z`: the same, then publishes to crates.io.
@@ -800,8 +806,7 @@ are static and that the dependency tree has no OpenSSL or native-tls, and attach
 
 Release notes come from the matching section of [CHANGELOG.md](CHANGELOG.md); a final tag fails if it has none.
 
-The publish job runs only for final tags and uses the GitHub environment **`crates-io`**. Before the first final
-release the repository owner creates that environment, adds required reviewers (manual approval of each publish).
+The publish job runs only for final tags and uses the GitHub environment **`crates-io`**. The repository owner creates that environment, adds required reviewers (manual approval of each publish).
 Authentication uses crates.io Trusted Publishing (OIDC, workflow `release.yml`, environment `crates-io`); no
 token is stored as a secret. `cargo publish --dry-run --locked`
 runs in the CI gate.

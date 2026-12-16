@@ -13,7 +13,7 @@ const KEY: ChangeKey = ChangeKey {
 };
 
 fn parse(text: &str) -> Result<config::Snapshot, ConfigError> {
-    parse_snapshot(text, None, KEY, "test")
+    parse_snapshot(text, None, KEY, "test", config::LoadOptions::default())
 }
 
 #[test]

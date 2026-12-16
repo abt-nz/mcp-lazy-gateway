@@ -77,7 +77,14 @@ impl Rig {
     fn cfg_for(&self, url: &str) -> config::ServerConfig {
         let text = json!({"servers": {"srv": {"transport": "http", "url": url, "auth": "oauth"}}})
             .to_string();
-        config::parse_config(&text, "servers.json").unwrap().servers["srv"].clone()
+        // the fakes are plain http on loopback
+        let load = config::LoadOptions {
+            allow_loopback_http: true,
+        };
+        config::parse_config(&text, "servers.json", load)
+            .unwrap()
+            .servers["srv"]
+            .clone()
     }
 
     fn seed_client(&self) {

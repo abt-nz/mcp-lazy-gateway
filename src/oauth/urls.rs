@@ -172,7 +172,9 @@ fn is_internal_ip(ip: &IpAddr) -> bool {
     }
 }
 
-/// Parse and check a URL: https, or (test switch only) http with a loopback IP literal.
+/// Parse and check a URL: https, or (test switch only) http with a loopback IP literal. The
+/// config loader refuses an http server url for OAuth on its own (it takes the same switch as
+/// an explicit option); this check covers the URLs that a server names (metadata, endpoints).
 /// `endpoint` (a URL that a server named) also refuses text with a byte outside visible
 /// ASCII or with a backslash, and https hosts that are internal IP literals (no DNS is
 /// done). The checks run on the raw string: a URL parser silently drops tabs and line
