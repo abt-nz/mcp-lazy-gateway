@@ -17,7 +17,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use crate::audit::{self, FileAudit};
-use crate::config::{self, Config, HeaderValue, ServerConfig, Transport};
+use crate::config::{self, Config, HeaderValue, LoadOptions, ServerConfig, Transport};
 use crate::hash::sha256_hex;
 use crate::import::write_atomic;
 use crate::log::ProfileLog;
@@ -127,9 +127,9 @@ fn unknown_server(name: &str, cfg: &Config) -> String {
     )
 }
 
-pub(crate) fn load(config_path: &Path) -> Result<(String, Config), String> {
+pub(crate) fn load(config_path: &Path, opts: LoadOptions) -> Result<(String, Config), String> {
     let text = config::read_text_checked(config_path).map_err(|e| e.to_string())?;
-    let cfg = config::parse_config(&text, &config_path.display().to_string())
+    let cfg = config::parse_config(&text, &config_path.display().to_string(), opts)
         .map_err(|e| format!("{e}; fix the file first"))?;
     Ok((text, cfg))
 }
@@ -150,10 +150,15 @@ pub(crate) fn scrubber_for(cfg: &Config) -> Scrubber {
 }
 
 /// Run a `policy` command. `Ok` is the text for stdout, `Err` the message for stderr.
-pub fn run(config_path: &Path, state_dir: &Path, op: &PolicyOp) -> Result<String, String> {
+pub fn run(
+    config_path: &Path,
+    state_dir: &Path,
+    op: &PolicyOp,
+    opts: LoadOptions,
+) -> Result<String, String> {
     match op {
         PolicyOp::Show(server) => {
-            let (_, cfg) = load(config_path)?;
+            let (_, cfg) = load(config_path, opts)?;
             let sc = scrubber_for(&cfg);
             let mut out = String::new();
             match server {
@@ -172,9 +177,11 @@ pub fn run(config_path: &Path, state_dir: &Path, op: &PolicyOp) -> Result<String
             }
             Ok(sc.scrub(&out))
         }
-        PolicyOp::Deny(server, globs) => edit(config_path, state_dir, server, "deny", globs),
-        PolicyOp::Undeny(server, globs) => edit(config_path, state_dir, server, "undeny", globs),
-        PolicyOp::Reset(server) => edit(config_path, state_dir, server, "reset", &[]),
+        PolicyOp::Deny(server, globs) => edit(config_path, state_dir, server, "deny", globs, opts),
+        PolicyOp::Undeny(server, globs) => {
+            edit(config_path, state_dir, server, "undeny", globs, opts)
+        }
+        PolicyOp::Reset(server) => edit(config_path, state_dir, server, "reset", &[], opts),
     }
 }
 
@@ -184,6 +191,7 @@ fn edit(
     server: &str,
     op: &str,
     globs: &[String],
+    opts: LoadOptions,
 ) -> Result<String, String> {
     if globs.iter().any(|g| g.is_empty()) {
         return Err("a glob must not be empty".into());
@@ -192,7 +200,7 @@ fn edit(
         return Err(format!("policy {op}: name at least one glob"));
     }
     let _lock = Lock::take(config_path)?;
-    let (text, cfg) = load(config_path)?;
+    let (text, cfg) = load(config_path, opts)?;
     let sc = scrubber_for(&cfg);
     let before = cfg
         .servers
@@ -255,7 +263,7 @@ fn edit(
     }
     let mut new_text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     new_text.push('\n');
-    let new_cfg = config::parse_config(&new_text, &config_path.display().to_string())
+    let new_cfg = config::parse_config(&new_text, &config_path.display().to_string(), opts)
         .map_err(|e| sc.scrub(&format!("the result would not load: {e}")))?;
     let after = &new_cfg.servers[server];
 

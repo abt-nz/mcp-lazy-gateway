@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use mcp_lazy_gateway::audit::{self, FileAudit};
 use mcp_lazy_gateway::authcli::{self, AuthOp, ServerAddArgs};
 use mcp_lazy_gateway::child::Knobs;
-use mcp_lazy_gateway::config;
+use mcp_lazy_gateway::config::{self, LoadOptions};
 use mcp_lazy_gateway::gateway::Gateway;
 use mcp_lazy_gateway::import::{self, ImportOpts};
 use mcp_lazy_gateway::log::{default_state_dir, ProfileLog};
@@ -23,8 +23,10 @@ use serde_json::json;
 #[command(name = "mcp-lazy-gateway", version, about)]
 struct Cli {
     /// Path to servers.json (default: ~/.config/mcp-lazy-gateway/servers.json); for
-    /// import-claude, policy, profile, common, auth and server the file that is read or edited
-    #[arg(long, value_name = "PATH", global = true)]
+    /// import-claude, policy, profile, common, auth and server the file that is read or
+    /// edited. Goes before the subcommand (`mcp-lazy-gateway --config PATH policy ...`);
+    /// after it the flag is an error
+    #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
     /// Profile to activate (default: the profile whose `projects` contain the working
@@ -32,8 +34,9 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
 
-    /// Directory for the profile log and the audit files (default: ~/.local/state/mcp-lazy-gateway)
-    #[arg(long, value_name = "DIR", global = true)]
+    /// Directory for the profile log and the audit files (default: ~/.local/state/mcp-lazy-gateway).
+    /// Goes before the subcommand, like --config
+    #[arg(long, value_name = "DIR")]
     state_dir: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -42,7 +45,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Copy HTTP server registrations of Claude Code into servers.json (empty allow list)
+    /// Copy HTTP server registrations of Claude Code into servers.json (new servers allow every tool)
     ImportClaude {
         /// Claude Code's config file (~/.claude.json)
         #[arg(long, value_name = "PATH")]
@@ -224,6 +227,14 @@ fn insecure_loopback() -> bool {
     std::env::var_os(TEST_HTTP_LOOPBACK).is_some_and(|v| v == "1")
 }
 
+/// The config loader's options: the same test switch, handed over explicitly (the loader
+/// itself never reads the environment).
+fn load_options() -> LoadOptions {
+    LoadOptions {
+        allow_loopback_http: insecure_loopback(),
+    }
+}
+
 /// Run an `auth` command and print its result.
 async fn run_auth(config: Option<PathBuf>, state_dir: Option<PathBuf>, op: AuthOp) -> ExitCode {
     let hint_flags = authcli::hint_flags(config.as_deref(), state_dir.as_deref());
@@ -281,7 +292,7 @@ fn run_server_add(
             return ExitCode::FAILURE;
         }
     };
-    match authcli::server_add(&config, &state_dir, &args) {
+    match authcli::server_add(&config, &state_dir, &args, load_options()) {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS
@@ -312,7 +323,7 @@ fn run_profile(
             return ExitCode::FAILURE;
         }
     };
-    match profilecli::run(&config, &state_dir, &op) {
+    match profilecli::run(&config, &state_dir, &op, load_options()) {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS
@@ -359,6 +370,7 @@ async fn main() -> ExitCode {
                 force,
                 as_name,
                 profile,
+                load: load_options(),
             };
             match import::run(&opts) {
                 Ok(out) => {
@@ -392,7 +404,7 @@ async fn main() -> ExitCode {
                 PolicyAction::Undeny { server, globs } => PolicyOp::Undeny(server, globs),
                 PolicyAction::Reset { server } => PolicyOp::Reset(server),
             };
-            match policycli::run(&config, &state_dir, &op) {
+            match policycli::run(&config, &state_dir, &op, load_options()) {
                 Ok(out) => {
                     print!("{out}");
                     ExitCode::SUCCESS
@@ -488,8 +500,9 @@ async fn run(cli: Cli) -> Result<(), String> {
     };
     // The profile is selected once, here: --profile, else the working directory.
     let cwd = std::env::current_dir().ok();
-    let reloader = config::Reloader::start(path, cli.profile.as_deref(), cwd.as_deref())
-        .map_err(|e| e.to_string())?;
+    let reloader =
+        config::Reloader::start_with(path, cli.profile.as_deref(), cwd.as_deref(), load_options())
+            .map_err(|e| e.to_string())?;
     let snap = reloader.snapshot();
     let scrubber = Arc::new(Scrubber::new());
     let state_dir = match cli.state_dir {

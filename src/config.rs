@@ -270,11 +270,20 @@ pub fn url_host(url: &str) -> Option<&str> {
     }
 }
 
+/// Options of the config loader. The default is the strict setting of production.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// Accept an `http://` url with a loopback IP literal for a server with
+    /// `"auth": "oauth"`. Tests only: the binary sets it from the test switch
+    /// `MCP_LAZY_GATEWAY_TEST_OAUTH_HTTP_LOOPBACK`; the loader never reads the environment.
+    pub allow_loopback_http: bool,
+}
+
 impl Config {
     /// Structural validation of the whole config.
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    pub fn validate(&self, opts: LoadOptions) -> Result<(), ConfigError> {
         for (name, s) in &self.servers {
-            validate_server(name, s)
+            validate_server(name, s, opts)
                 .map_err(|e| ConfigError::Invalid(format!("server {name:?}: {e}")))?;
         }
         for sn in &self.common {
@@ -330,7 +339,7 @@ impl Config {
     }
 }
 
-fn validate_server(name: &str, s: &ServerConfig) -> Result<(), String> {
+fn validate_server(name: &str, s: &ServerConfig, opts: LoadOptions) -> Result<(), String> {
     if !valid_name(name) {
         return Err("name must match ^[a-z0-9][a-z0-9_-]{0,63}$".into());
     }
@@ -378,7 +387,7 @@ fn validate_server(name: &str, s: &ServerConfig) -> Result<(), String> {
     if s.timeout_s == Some(0) || s.tool_timeouts.values().any(|t| *t == 0) {
         return Err("timeouts must be positive".into());
     }
-    validate_auth(s)
+    validate_auth(s, opts)
 }
 
 /// True for `127.0.0.0/8` and `::1` written as an IP literal (`[::1]` with brackets).
@@ -393,8 +402,8 @@ fn is_loopback_literal(host: &str) -> bool {
     }
 }
 
-const OAUTH_URL_MSG: &str = "with \"auth\": \"oauth\" the url must be https:// \
-     (http:// only for a loopback IP literal)";
+const OAUTH_URL_MSG: &str =
+    "with \"auth\": \"oauth\" https is required: the url must start with https://";
 const OAUTH_URL_QUERY_MSG: &str =
     "with \"auth\": \"oauth\" the url must not have a query or fragment";
 const OAUTH_SCOPE_MSG: &str = "oauth.scopes entries must be 1 to 128 printable ASCII \
@@ -406,7 +415,7 @@ fn scope_char_ok(b: u8) -> bool {
     b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b)
 }
 
-fn validate_auth(s: &ServerConfig) -> Result<(), String> {
+fn validate_auth(s: &ServerConfig, opts: LoadOptions) -> Result<(), String> {
     if s.auth.is_none() && s.oauth.is_none() {
         return Ok(());
     }
@@ -417,8 +426,9 @@ fn validate_auth(s: &ServerConfig) -> Result<(), String> {
         return Err("oauth options need \"auth\": \"oauth\"".into());
     }
     let url = s.url.as_deref().unwrap_or("");
-    let loopback_http =
-        url.starts_with("http://") && url_host(url).is_some_and(is_loopback_literal);
+    let loopback_http = opts.allow_loopback_http
+        && url.starts_with("http://")
+        && url_host(url).is_some_and(is_loopback_literal);
     if !url.starts_with("https://") && !loopback_http {
         return Err(OAUTH_URL_MSG.into());
     }
@@ -709,12 +719,16 @@ pub fn open_checked(path: &Path) -> Result<(File, ChangeKey), ConfigError> {
 }
 
 /// Parse and validate config text: the gateway's own loader, without profile selection.
-pub fn parse_config(text: &str, path_for_errors: &str) -> Result<Config, ConfigError> {
+pub fn parse_config(
+    text: &str,
+    path_for_errors: &str,
+    opts: LoadOptions,
+) -> Result<Config, ConfigError> {
     let config: Config = serde_json::from_str(text).map_err(|e| ConfigError::Parse {
         path: path_for_errors.to_string(),
         reason: redact_serde_message(&e.to_string()),
     })?;
-    config.validate()?;
+    config.validate(opts)?;
     Ok(config)
 }
 
@@ -748,8 +762,9 @@ pub fn parse_snapshot(
     profile: Option<&str>,
     key: ChangeKey,
     path_for_errors: &str,
+    opts: LoadOptions,
 ) -> Result<Snapshot, ConfigError> {
-    let config = parse_config(text, path_for_errors)?;
+    let config = parse_config(text, path_for_errors, opts)?;
     let sel = select_profile(&config, profile, None)?;
     build_snapshot(config, &sel, key, text)
 }
@@ -784,16 +799,17 @@ fn read_snapshot(
     file: File,
     key: ChangeKey,
     profile: Option<&str>,
+    opts: LoadOptions,
 ) -> Result<Snapshot, ConfigError> {
     let text = read_text(path, file)?;
-    parse_snapshot(&text, profile, key, &path.display().to_string())
+    parse_snapshot(&text, profile, key, &path.display().to_string(), opts)
 }
 
 /// Load a config file securely and resolve the profile from `profile` only (see
 /// [`Reloader::start`] for the selection by working directory).
 pub fn load(path: &Path, profile: Option<&str>) -> Result<Snapshot, ConfigError> {
     let (file, key) = open_checked(path)?;
-    read_snapshot(path, file, key, profile)
+    read_snapshot(path, file, key, profile, LoadOptions::default())
 }
 
 /// Result of a successful reload check.
@@ -808,30 +824,53 @@ pub enum Reload {
 pub struct Reloader {
     path: PathBuf,
     selection: Selection,
+    opts: LoadOptions,
     current: Mutex<Arc<Snapshot>>,
 }
 
 impl Reloader {
-    /// Load with `--profile` semantics only (no working-directory match).
+    /// Load with `--profile` semantics only (no working-directory match) and the strict
+    /// default [`LoadOptions`].
     pub fn new(path: PathBuf, profile: Option<String>) -> Result<Self, ConfigError> {
-        Self::start(path, profile.as_deref(), None)
+        Self::new_with(path, profile, LoadOptions::default())
+    }
+
+    /// Like [`Reloader::new`], with explicit [`LoadOptions`] (used for every reload too).
+    pub fn new_with(
+        path: PathBuf,
+        profile: Option<String>,
+        opts: LoadOptions,
+    ) -> Result<Self, ConfigError> {
+        Self::start_with(path, profile.as_deref(), None, opts)
     }
 
     /// Load and select the profile: `flag`, else the longest `projects` match of `cwd`,
-    /// else none. The selection is pinned for the life of the reloader.
+    /// else none. The selection is pinned for the life of the reloader. Strict default
+    /// [`LoadOptions`].
     pub fn start(
         path: PathBuf,
         flag: Option<&str>,
         cwd: Option<&Path>,
     ) -> Result<Self, ConfigError> {
+        Self::start_with(path, flag, cwd, LoadOptions::default())
+    }
+
+    /// Like [`Reloader::start`], with explicit [`LoadOptions`] (used for every reload too).
+    pub fn start_with(
+        path: PathBuf,
+        flag: Option<&str>,
+        cwd: Option<&Path>,
+        opts: LoadOptions,
+    ) -> Result<Self, ConfigError> {
         let (file, key) = open_checked(&path)?;
         let text = read_text(&path, file)?;
-        let config = parse_config(&text, &path.display().to_string())?;
+        let config = parse_config(&text, &path.display().to_string(), opts)?;
         let selection = select_profile(&config, flag, cwd)?;
         let snap = build_snapshot(config, &selection, key, &text)?;
         Ok(Self {
             path,
             selection,
+            opts,
             current: Mutex::new(Arc::new(snap)),
         })
     }
@@ -877,7 +916,7 @@ impl Reloader {
             }
             let text = read_text(&self.path, file)?;
             // The pinned selection is reused: a reload never selects again.
-            let parsed = parse_config(&text, &self.path.display().to_string())
+            let parsed = parse_config(&text, &self.path.display().to_string(), self.opts)
                 .and_then(|c| build_snapshot(c, &self.selection, key, &text));
             let snap = match parsed {
                 Ok(s) => Arc::new(s),
@@ -913,7 +952,7 @@ mod tests {
     };
 
     fn parse(text: &str, profile: Option<&str>) -> Result<Snapshot, ConfigError> {
-        parse_snapshot(text, profile, KEY, "test")
+        parse_snapshot(text, profile, KEY, "test", LoadOptions::default())
     }
 
     const BASIC: &str = r#"{"servers":{"a":{"transport":"http","url":"https://example.com/mcp","allow":["x"]},
@@ -999,7 +1038,7 @@ mod tests {
             r#"{{"servers":{{"a":{{"transport":"stdio","command":"c"}},"b":{{"transport":"stdio","command":"c"}},"c":{{"transport":"stdio","command":"c"}}}},
                 "common":{common},"profiles":{profiles}}}"#
         );
-        parse_config(&t, "test").unwrap()
+        parse_config(&t, "test", LoadOptions::default()).unwrap()
     }
 
     #[test]
@@ -1174,7 +1213,9 @@ mod tests {
 
     fn oauth_err(entry: &str) -> String {
         let text = format!(r#"{{"servers":{{"s":{entry}}}}}"#);
-        parse_config(&text, "t").unwrap_err().to_string()
+        parse_config(&text, "t", LoadOptions::default())
+            .unwrap_err()
+            .to_string()
     }
 
     #[test]
@@ -1182,11 +1223,14 @@ mod tests {
         let ok = r#"{"servers":{"miro":{"transport":"http","url":"https://mcp.miro.com","auth":"oauth",
             "oauth":{"scopes":["boards:read","boards:write"],"client_id":"abc",
             "redirect_uri":"http://localhost:47613/callback"}}}}"#;
-        let cfg = parse_config(ok, "t").unwrap();
+        let cfg = parse_config(ok, "t", LoadOptions::default()).unwrap();
         assert_eq!(cfg.servers["miro"].auth, Some(AuthKind::Oauth));
         let ok_loop = r#"{"servers":{"s":{"transport":"http","auth":"oauth",
             "url":"http://127.0.0.1:9/mcp"}}}"#;
-        assert!(parse_config(ok_loop, "t").is_ok());
+        let loop_ok = LoadOptions {
+            allow_loopback_http: true,
+        };
+        assert!(parse_config(ok_loop, "t", loop_ok).is_ok());
 
         let e = oauth_err(r#"{"transport":"stdio","command":"c","auth":"oauth"}"#);
         assert!(e.contains("only valid for transport http"), "{e}");
@@ -1222,7 +1266,30 @@ mod tests {
         }
         let v6 = r#"{"servers":{"s":{"transport":"http","url":"https://h/m","auth":"oauth",
             "oauth":{"redirect_uri":"http://[::1]:5/cb"}}}}"#;
-        assert!(parse_config(v6, "t").is_ok());
+        assert!(parse_config(v6, "t", LoadOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn oauth_loopback_http_needs_the_explicit_option() {
+        let text = r#"{"servers":{"srv":{"transport":"http","auth":"oauth",
+            "url":"http://127.0.0.1:9/mcp"}}}"#;
+        let e = parse_config(text, "t", LoadOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("https is required"), "{e}");
+        assert!(e.contains("\"srv\""), "{e}");
+        let loop_ok = LoadOptions {
+            allow_loopback_http: true,
+        };
+        assert!(parse_config(text, "t", loop_ok).is_ok());
+        // the option does not open anything else
+        let remote = r#"{"servers":{"srv":{"transport":"http","auth":"oauth",
+            "url":"http://example.com/mcp"}}}"#;
+        let e = parse_config(remote, "t", loop_ok).unwrap_err().to_string();
+        assert!(e.contains("https is required"), "{e}");
+        // and a server without oauth is not affected either way
+        let plain = r#"{"servers":{"srv":{"transport":"http","url":"http://127.0.0.1:9/mcp"}}}"#;
+        assert!(parse_config(plain, "t", LoadOptions::default()).is_ok());
     }
 
     #[test]
@@ -1231,8 +1298,8 @@ mod tests {
         let a = r#"{"servers":{"s":{"transport":"http","url":"https://h/m","auth":"oauth",
             "oauth":{"scopes":["a"]}}}}"#;
         let b = a.replace("\"a\"", "\"b\"");
-        let ca = parse_config(a, "t").unwrap();
-        let cb = parse_config(&b, "t").unwrap();
+        let ca = parse_config(a, "t", LoadOptions::default()).unwrap();
+        let cb = parse_config(&b, "t", LoadOptions::default()).unwrap();
         assert_ne!(
             ConnSpec::from_config(&ca.servers["s"]),
             ConnSpec::from_config(&cb.servers["s"])

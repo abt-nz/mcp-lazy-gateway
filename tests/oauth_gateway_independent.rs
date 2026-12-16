@@ -9,7 +9,7 @@ use common::fake_oauth::{link, FakeOAuth};
 use common::*;
 use mcp_lazy_gateway::audit::FileAudit;
 use mcp_lazy_gateway::child::Knobs;
-use mcp_lazy_gateway::config::Reloader;
+use mcp_lazy_gateway::config::{LoadOptions, Reloader};
 use mcp_lazy_gateway::gateway::{CallArgs, Gateway, LogArgs, ToolsArgs};
 use mcp_lazy_gateway::log::ProfileLog;
 use mcp_lazy_gateway::oauth::store::{self, ClientRecord, Tokens};
@@ -89,7 +89,11 @@ impl Rig {
         };
         let scrubber = Arc::new(Scrubber::new());
         let log = Arc::new(ProfileLog::open(&state, None, scrubber.clone()).unwrap());
-        let reloader = Reloader::new(cfg.clone(), None).unwrap();
+        // The fakes are plain http on loopback: the config loader gets the test option.
+        let load = LoadOptions {
+            allow_loopback_http: true,
+        };
+        let reloader = Reloader::new_with(cfg.clone(), None, load).unwrap();
         let hash = reloader.snapshot().hash.clone();
         let audit = FileAudit::create(&state, None, &hash, scrubber.clone(), log.clone());
         let audit = Arc::new(audit.unwrap());

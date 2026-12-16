@@ -49,7 +49,7 @@ pub mod fake_oauth;
 
 use mcp_lazy_gateway::audit::RecordingAudit;
 use mcp_lazy_gateway::child::Knobs;
-use mcp_lazy_gateway::config::Reloader;
+use mcp_lazy_gateway::config::{LoadOptions, Reloader};
 use mcp_lazy_gateway::gateway::{CallArgs, Gateway};
 use mcp_lazy_gateway::log::ProfileLog;
 use mcp_lazy_gateway::oauth::OAuthEnv;
@@ -121,7 +121,11 @@ fn harness_inner(config: &str, mut knobs: Knobs, oauth: bool) -> Harness {
     let scrubber = Arc::new(Scrubber::new());
     let log = Arc::new(ProfileLog::open(&state_dir, None, scrubber.clone()).unwrap());
     let audit = Arc::new(RecordingAudit::default());
-    let reloader = Reloader::new(cfg_path.clone(), None).unwrap();
+    // With `oauth` the fakes are plain http on loopback: the loader gets the test option.
+    let load = LoadOptions {
+        allow_loopback_http: oauth,
+    };
+    let reloader = Reloader::new_with(cfg_path.clone(), None, load).unwrap();
     let gw = Gateway::new(reloader, log, scrubber, knobs, audit.clone());
     Harness {
         gw,

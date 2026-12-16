@@ -154,7 +154,12 @@ fn symlinked_cwd_and_symlinked_project_match() {
     v["profiles"]["work"]["projects"] = json!(["/nonexistent-mlg-pr7/q/./r/../r"]);
     write_cfg(&t.cfg(), &v);
     let sel = config::select_profile(
-        &config::parse_config(&std::fs::read_to_string(t.cfg()).unwrap(), "t").unwrap(),
+        &config::parse_config(
+            &std::fs::read_to_string(t.cfg()).unwrap(),
+            "t",
+            config::LoadOptions::default(),
+        )
+        .unwrap(),
         None,
         Some(Path::new("/nonexistent-mlg-pr7/q/r/s")),
     )
@@ -550,13 +555,13 @@ fn import_claude_as_and_profile() {
     let target = d.path("cfg/servers.json");
     let run = |extra: &[&str]| {
         let mut args = vec![
+            "--config".to_string(),
+            target.display().to_string(),
             "import-claude".to_string(),
             "--claude-config".to_string(),
             claude.display().to_string(),
             "--project".to_string(),
             project.display().to_string(),
-            "--config".to_string(),
-            target.display().to_string(),
         ];
         args.extend(extra.iter().map(|a| a.to_string()));
         Command::new(BIN).args(&args).output().unwrap()
