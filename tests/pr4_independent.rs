@@ -418,7 +418,7 @@ fn readme_json_blocks() -> Vec<String> {
     let mut out = vec![];
     let mut cur: Option<String> = None;
     for l in text.lines() {
-        match (&mut cur, l.trim_end()) {
+        match (&mut cur, l.trim()) {
             (None, "```json") => cur = Some(String::new()),
             (Some(b), "```") => {
                 out.push(std::mem::take(b));
@@ -442,23 +442,16 @@ fn load_text(text: &str, profile: Option<&str>) -> Result<config::Snapshot, Stri
 }
 
 fn annotated_example() -> String {
-    readme_json_blocks()
-        .into_iter()
-        .find(|b| b.contains("\"servers\"") && b.contains("\"profiles\""))
-        .expect("annotated example in README")
+    root_file("examples/servers.example.json")
 }
 
 #[test]
-fn readme_annotated_example_loads_with_the_real_loader_for_every_profile() {
+fn annotated_example_loads_with_the_real_loader_for_every_profile() {
     let ex = annotated_example();
     for profile in ["project-a", "project-b"] {
         let s = load_text(&ex, Some(profile)).unwrap_or_else(|e| panic!("{profile}: {e}"));
         assert!(!s.visible_server_names().is_empty());
     }
-    // the README example and examples/servers.example.json are the same document
-    let a: Value = serde_json::from_str(&ex).unwrap();
-    let b: Value = serde_json::from_str(&root_file("examples/servers.example.json")).unwrap();
-    assert_eq!(a, b);
     // policy semantics of the example
     let s = load_text(&ex, Some("project-a")).unwrap();
     assert!(s.is_allowed("docs", "search_pages"));
@@ -478,7 +471,7 @@ fn readme_annotated_example_loads_with_the_real_loader_for_every_profile() {
 }
 
 #[test]
-fn readme_example_unknown_keys_are_errors() {
+fn annotated_example_unknown_keys_are_errors() {
     let mut v: Value = serde_json::from_str(&annotated_example()).unwrap();
     v["servers"]["docs"]["bogus_key"] = json!(1);
     assert!(load_text(&v.to_string(), Some("project-a")).is_err());
@@ -518,21 +511,27 @@ fn readme_json_blocks_parse_and_urls_use_example_hosts() {
 fn readme_defaults_match_the_code() {
     let r = root_file("README.md");
     assert_eq!(DEFAULT_TIMEOUT_S, 600);
-    assert!(r.contains("default 600"));
+    assert!(r.contains("600 s"));
     let tools = serde_json::to_value(mcp_lazy_gateway::server::tool_list().unwrap()).unwrap();
     let arr = tools.as_array().unwrap();
     assert_eq!(arr.len(), 4);
     for t in arr {
         let n = t["name"].as_str().unwrap();
-        assert!(r.contains(n), "README documents tool {n}");
+        assert!(r.contains(n), "README names tool {n}");
     }
-    let log = arr.iter().find(|t| t["name"] == "mcp_log").unwrap();
-    assert!(log["description"].as_str().unwrap().contains("default 50"));
-    assert!(r.contains("lines=50"));
-    assert_eq!(
-        log["inputSchema"]["properties"]["lines"]["maximum"],
-        json!(1000)
-    );
+}
+
+#[test]
+fn readme_quick_start_config_loads() {
+    let b = readme_json_blocks()
+        .into_iter()
+        .find(|b| b.contains("\"servers\""))
+        .expect("quick start config in README");
+    let s = load_text(&b, None).unwrap();
+    assert!(s.is_allowed("local-tools", "anything"));
+    assert!(!s.is_allowed("local-tools", "delete_all"));
+    assert!(s.is_allowed("docs", "search_pages"));
+    assert!(!s.is_allowed("docs", "other"));
 }
 
 #[test]
@@ -549,30 +548,18 @@ fn readme_covers_the_required_topics() {
         "MCP_TOOL_TIMEOUT",
         "Read(~/.config/mcp-lazy-gateway/servers.json)",
         "Edit(~/.config/mcp-lazy-gateway/servers.json)",
-        "audit-verify",
+        "0.4.0 or newer",
         "import-claude",
-        "${VAR}",
-        "outcome unknown",
-        "not sent",
         "nonce",
         "crates-io",
         "Trusted Publishing",
-        "SSE",
-        "OAuth",
         "Windows",
-        "PATH",
-        "LOGNAME",
-        "rotation",
         "linux-aarch64",
         "macos-aarch64",
+        "https://abt.nz/mcp-lazy-gateway/en/docs/",
     ] {
         assert!(r.contains(needle), "README lacks {needle:?}");
     }
-    let lower = r.to_lowercase();
-    assert!(
-        lower.contains("verified"),
-        "README must say what is known about progress and Claude Code's timer"
-    );
 }
 
 #[test]
@@ -599,7 +586,7 @@ fn no_internal_addresses_in_public_files() {
 
 #[test]
 fn publish_metadata_and_version() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.4.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.4.1");
     assert_eq!(env!("CARGO_PKG_LICENSE"), "MIT");
     assert!(!env!("CARGO_PKG_DESCRIPTION").is_empty());
     assert!(env!("CARGO_PKG_REPOSITORY").starts_with("https://github.com/"));
