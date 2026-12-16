@@ -7,6 +7,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-16
+
+### Changed
+
+- Documentation moved to <https://abt.nz/mcp-lazy-gateway/en/docs/>, which is now the full reference: every
+  subcommand, every config key, the four tools, OAuth, audit and the threat model, brought in line with the code.
+  The README is now short: overview, install, quick start, the Claude Code permission rules (the `allow` rules
+  require 0.4.0 or newer) and a short threat model, with links to the site.
+- Documented that a command prefixed with environment variables (`XDG_STATE_HOME=... mcp-lazy-gateway ...`) does
+  not match a Claude Code `allow` rule and prompts (checked live in default permission mode).
+
+No change to the binary's behaviour.
+
 ## [0.4.0] - 2026-12-16
 
 ### Security
