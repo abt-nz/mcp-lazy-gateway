@@ -9,8 +9,8 @@ repository = "https://github.com/abt-nz/mcp-lazy-gateway"
 readme = "README.md"
 keywords = ["mcp", "gateway", "llm", "claude", "agents"]
 categories = ["command-line-utilities", "development-tools"]
-# Tests, fixtures and CI files are not part of the published crate.
-exclude = [".github/", "scripts/", "tests/", "examples/fake_stdio_child.rs", ".gitleaksignore", "rust-toolchain.toml"]
+# Tests, fixtures, CI files and directory manifests are not part of the published crate.
+exclude = [".github/", "scripts/", "tests/", "examples/fake_stdio_child.rs", ".gitleaksignore", "rust-toolchain.toml", "server.json", "glama.json"]
 
 [dependencies]
 clap = { version = "=4.6.10", features = ["derive"] }
