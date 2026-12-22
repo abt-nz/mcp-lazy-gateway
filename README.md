@@ -159,6 +159,8 @@ creates a GitHub pre-release; a tag `vX.Y.Z` does the same, then publishes to cr
 environment `crates-io` with crates.io Trusted Publishing (OIDC, no stored token). `.github/workflows/release.yml`
 fails if the tag does not match `Cargo.toml` or if `CHANGELOG.md` has no section for a final tag.
 
+mcp-lazy-gateway is developed with [sessions](https://abt.nz/sessions/en/), a shared memory and task list for AI agents.
+
 ## License
 
 MIT, see `LICENSE`.
