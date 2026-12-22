@@ -948,3 +948,372 @@ async fn every_rejected_reload_is_audited_even_with_an_identical_error_message()
         "{hashes:?}"
     );
 }
+
+// ------------------------------------------------------------------------ MCP Registry
+
+const REGISTRY_NAME: &str = "io.github.abt-nz/mcp-lazy-gateway";
+
+fn json_file(rel: &str) -> Value {
+    serde_json::from_str(&root_file(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+#[test]
+fn server_json_matches_cargo_toml_and_declares_one_stdio_cargo_package() {
+    let s = json_file("server.json");
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        s["$schema"],
+        "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+    );
+    assert_eq!(s["name"], REGISTRY_NAME);
+    assert_eq!(s["title"], "MCP Lazy Gateway");
+    assert_eq!(s["websiteUrl"], "https://abt.nz/mcp-lazy-gateway/en/docs/");
+    assert_eq!(
+        s["repository"],
+        json!({"url": env!("CARGO_PKG_REPOSITORY"), "source": "github"})
+    );
+    assert_eq!(s["version"], version);
+    let packages = s["packages"].as_array().expect("packages is an array");
+    assert_eq!(packages.len(), 1, "{packages:?}");
+    assert_eq!(packages[0]["registryType"], "cargo");
+    assert_eq!(packages[0]["identifier"], env!("CARGO_PKG_NAME"));
+    assert_eq!(packages[0]["version"], version);
+    assert_eq!(packages[0]["transport"], json!({"type": "stdio"}));
+}
+
+#[test]
+fn server_json_description_fits_the_registry_limit() {
+    let s = json_file("server.json");
+    let d = s["description"].as_str().expect("description");
+    assert_eq!(
+        d,
+        "One stdio server, four tools, any number of child MCP servers on demand; \
+         policy and audit log."
+    );
+    assert!(d.chars().count() <= 100, "{}", d.chars().count());
+}
+
+#[test]
+fn glama_json_names_the_maintainer() {
+    assert_eq!(
+        json_file("glama.json"),
+        json!({
+            "$schema": "https://glama.ai/mcp/schemas/server.json",
+            "maintainers": ["abt-hub"]
+        })
+    );
+}
+
+/// Markdown without its HTML comments (crates.io strips them).
+fn without_html_comments(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("<!--") {
+        out.push_str(before);
+        rest = after.split_once("-->").map_or("", |(_, tail)| tail);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The lines of one `## ` section of the README, without the heading.
+fn readme_section(readme: &str, title: &str) -> String {
+    let heading = format!("## {title}");
+    let body: Vec<&str> = readme
+        .lines()
+        .skip_while(|l| l.trim_end() != heading)
+        .skip(1)
+        .take_while(|l| !l.starts_with("## "))
+        .collect();
+    assert!(!body.is_empty(), "README lacks the section {title}");
+    body.join("\n")
+}
+
+#[test]
+fn readme_install_section_shows_the_mcp_name_token() {
+    let visible = without_html_comments(&root_file("README.md"));
+    let name = json_file("server.json")["name"]
+        .as_str()
+        .expect("name")
+        .to_string();
+    let token = format!("mcp-name: {name}");
+    let install = readme_section(&visible, "Install");
+    let (_, after) = install
+        .split_once(&token)
+        .unwrap_or_else(|| panic!("Install section lacks a visible {token:?}"));
+    // A closing backtick or the end of the line, never anything glued to the name.
+    assert!(
+        after.is_empty() || after.starts_with('`') || after.starts_with('\n'),
+        "bad boundary after the token: {:?}",
+        after.chars().take(10).collect::<String>()
+    );
+    assert_eq!(visible.matches("mcp-name:").count(), 1);
+}
+
+#[test]
+fn readme_and_changelog_describe_the_registry_release() {
+    let releasing = readme_section(&root_file("README.md"), "Releasing");
+    for needle in ["MCP Registry", "OIDC", "server.json"] {
+        assert!(releasing.contains(needle), "Releasing lacks {needle:?}");
+    }
+    let changelog = root_file("CHANGELOG.md");
+    // The whole file: a release moves the entry out of [Unreleased].
+    assert!(changelog.contains("MCP Registry"));
+}
+
+#[test]
+fn registry_manifests_are_not_part_of_the_crate() {
+    let t = root_file("Cargo.toml");
+    let exclude = t
+        .lines()
+        .find(|l| l.starts_with("exclude ="))
+        .expect("exclude");
+    for f in ["\"server.json\"", "\"glama.json\""] {
+        assert!(exclude.contains(f), "{exclude}");
+    }
+}
+
+/// Names of all jobs of a workflow, in file order.
+fn job_names(wf: &str) -> Vec<String> {
+    wf.lines()
+        .skip_while(|l| *l != "jobs:")
+        .skip(1)
+        .filter(|l| l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #"))
+        .filter_map(|l| l.trim().strip_suffix(':').map(str::to_string))
+        .collect()
+}
+
+/// The entries of a job's own `permissions:` block, sorted.
+fn job_permissions(wf: &str, job: &str) -> Vec<String> {
+    let block = job_block(wf, job);
+    let mut entries: Vec<String> = block
+        .lines()
+        .skip_while(|l| l.trim_end() != "    permissions:")
+        .skip(1)
+        .take_while(|l| l.starts_with("      "))
+        .map(|l| l.split('#').next().unwrap_or(l).trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// A job block without its comment lines.
+fn job_code(wf: &str, job: &str) -> String {
+    job_block(wf, job)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn publish_registry_job_runs_last_and_for_final_tags_only() {
+    let w = release();
+    let p = job_code(&w, "publish-registry");
+    let lines: Vec<&str> = p.lines().collect();
+    for l in [
+        "    name: Publish to the MCP Registry",
+        "    needs: [verify, verify-install]",
+        "    if: needs.verify.outputs.final == 'true'",
+        "    runs-on: ubuntu-24.04",
+    ] {
+        assert!(lines.contains(&l), "publish-registry lacks {l:?}");
+    }
+    assert!(
+        lines.iter().any(|l| l.starts_with("    timeout-minutes:")),
+        "publish-registry needs a timeout"
+    );
+    // nothing waits for it: its failure blocks neither the release nor crates.io
+    for job in job_names(&w) {
+        for l in job_code(&w, &job).lines() {
+            if l.trim_start().starts_with("needs:") {
+                assert!(!l.contains("publish-registry"), "{job}: {l}");
+            }
+        }
+    }
+}
+
+#[test]
+fn id_token_write_belongs_to_the_two_publishing_jobs_only() {
+    let w = release();
+    assert_eq!(
+        job_permissions(&w, "publish-registry"),
+        ["contents: read", "id-token: write"]
+    );
+    let names = job_names(&w);
+    for j in ["verify", "build", "release", "publish", "verify-install"] {
+        assert!(names.iter().any(|n| n == j), "{j} not in {names:?}");
+    }
+    for job in &names {
+        let writes: Vec<String> = job_permissions(&w, job)
+            .into_iter()
+            .filter(|p| p.ends_with("write"))
+            .collect();
+        let expected: &[&str] = match job.as_str() {
+            "release" => &["contents: write"],
+            "publish" | "publish-registry" => &["id-token: write"],
+            _ => &[],
+        };
+        assert_eq!(writes, expected, "job {job}");
+    }
+    assert!(!w.contains("write-all"));
+}
+
+#[test]
+fn publish_registry_pins_and_verifies_the_publisher_before_running_it() {
+    let w = release();
+    let pinned = |kind: &str| -> (String, String) {
+        w.lines()
+            .filter_map(|l| l.trim().split_once(':'))
+            .find(|(k, _)| k.contains("PUBLISHER") && k.ends_with(kind))
+            .map(|(k, v)| {
+                let v = v.split('#').next().unwrap_or(v);
+                (k.to_string(), v.trim().trim_matches('"').to_string())
+            })
+            .unwrap_or_else(|| panic!("no pinned publisher {kind} in env"))
+    };
+    let (version_key, version) = pinned("VERSION");
+    let parts: Vec<&str> = version.trim_start_matches('v').split('.').collect();
+    assert!(
+        parts.len() == 3 && parts.iter().all(|p| p.parse::<u32>().is_ok()),
+        "{version}"
+    );
+    let (sha_key, sha) = pinned("SHA256");
+    assert!(
+        sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+        "{sha}"
+    );
+
+    // shell quotes around the binary's path do not matter here
+    let p = job_code(&w, "publish-registry").replace('"', "");
+    assert!(p.contains("github.com/modelcontextprotocol/registry/releases/download/"));
+    assert!(p.contains("linux_amd64"));
+    assert!(!p.contains("/latest"));
+    assert!(p.contains(&version_key) && p.contains(&sha_key), "{p}");
+    let at = |needle: &str| {
+        p.find(needle)
+            .unwrap_or_else(|| panic!("publish-registry lacks {needle:?}"))
+    };
+    let download = at("curl ");
+    let check = at("sha256sum ");
+    let extract = at("tar ");
+    let login = at("mcp-publisher login github-oidc");
+    let publish = at("mcp-publisher publish");
+    assert!(download < check, "checksum before the download");
+    assert!(check < extract, "extracted before the checksum");
+    assert!(extract < login && login < publish);
+    let line = p[check..].lines().next().unwrap_or("");
+    assert!(line.contains("-c") || line.contains("--check"), "{line}");
+    assert!(
+        !line.contains("||"),
+        "the check must not be ignored: {line}"
+    );
+}
+
+#[test]
+fn publish_registry_uses_no_secret_and_no_new_action() {
+    let w = release();
+    let p = job_code(&w, "publish-registry");
+    assert!(!p.contains("secrets"), "{p}");
+    assert!(!p.contains("continue-on-error"));
+    let uses: Vec<&str> = p
+        .lines()
+        .filter_map(|l| l.split_once("uses:").map(|(_, u)| u.trim()))
+        .collect();
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    assert!(uses[0].starts_with("actions/checkout@"), "{uses:?}");
+    assert!(
+        job_code(&w, "verify").contains(uses[0]),
+        "checkout pin differs from the other jobs"
+    );
+    assert!(p.contains("persist-credentials: false"));
+}
+
+/// The scripts of every `run:` step of a job, in order.
+fn run_scripts(wf: &str, job: &str) -> Vec<String> {
+    let block = job_block(wf, job);
+    let mut lines = block.lines().peekable();
+    let mut scripts = Vec::new();
+    while let Some(l) = lines.next() {
+        let key = l.trim_start().trim_start_matches("- ");
+        let Some(value) = key.strip_prefix("run:") else {
+            continue;
+        };
+        if value.trim() != "|" {
+            scripts.push(value.trim().to_string());
+            continue;
+        }
+        let column = l.len() - key.len();
+        let mut script = String::new();
+        while let Some(next) = lines.peek() {
+            let indent = next.len() - next.trim_start().len();
+            if !next.trim().is_empty() && indent <= column {
+                break;
+            }
+            script.push_str(next.get(column + 2..).unwrap_or(""));
+            script.push('\n');
+            lines.next();
+        }
+        scripts.push(script);
+    }
+    scripts
+}
+
+/// Run the whole `verify` job for a tag against a given `server.json`.
+fn verify_with_server_json(tag: &str, server: &Value) -> (bool, String) {
+    let version = env!("CARGO_PKG_VERSION");
+    let dir = TmpDir::new("p4-registry");
+    fs::write(dir.path("Cargo.toml"), root_file("Cargo.toml")).unwrap();
+    let changelog = format!("# Changelog\n\n## [{version}]\n\n- entry\n");
+    fs::write(dir.path("CHANGELOG.md"), changelog).unwrap();
+    fs::write(dir.path("server.json"), server.to_string()).unwrap();
+    let out = dir.path("out");
+    fs::write(&out, "").unwrap();
+    let scripts = run_scripts(&release(), "verify");
+    assert!(!scripts.is_empty());
+    let mut log = String::new();
+    for script in scripts {
+        fs::write(dir.path("s.sh"), script).unwrap();
+        let o = Command::new("bash")
+            .arg("-e")
+            .arg(dir.path("s.sh"))
+            .current_dir(&dir.0)
+            .env("REF_TYPE", "tag")
+            .env("REF_NAME", tag)
+            .env("GITHUB_REF_TYPE", "tag")
+            .env("GITHUB_REF_NAME", tag)
+            .env("VERSION", version)
+            .env("GITHUB_OUTPUT", &out)
+            .output()
+            .unwrap();
+        log.push_str(&String::from_utf8_lossy(&o.stdout));
+        log.push_str(&String::from_utf8_lossy(&o.stderr));
+        if !o.status.success() {
+            return (false, log);
+        }
+    }
+    (true, log)
+}
+
+#[test]
+fn verify_fails_a_tag_whose_version_server_json_does_not_carry() {
+    let version = env!("CARGO_PKG_VERSION");
+    let good = json_file("server.json");
+    for tag in [format!("v{version}"), format!("v{version}-rc1")] {
+        let (ok, log) = verify_with_server_json(&tag, &good);
+        assert!(ok, "{tag}: {log}");
+
+        let mut top = good.clone();
+        top["version"] = json!("9.9.9");
+        let mut package = good.clone();
+        package["packages"][0]["version"] = json!("9.9.9");
+        let mut missing = good.clone();
+        missing["packages"] = json!([]);
+        for bad in [top, package, missing] {
+            let (ok, log) = verify_with_server_json(&tag, &bad);
+            assert!(!ok, "{tag} must fail for {bad}: {log}");
+            assert!(log.contains("::error::"), "{log}");
+        }
+    }
+}

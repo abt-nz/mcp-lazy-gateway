@@ -29,6 +29,8 @@ Pick one.
 
 The build uses rustls, there is no OpenSSL; HTTPS certificates are checked against the system trust store.
 
+MCP Registry name: `mcp-name: io.github.abt-nz/mcp-lazy-gateway`
+
 ## Quick start
 
 1. Write `~/.config/mcp-lazy-gateway/servers.json` with mode 0600 (the gateway refuses any other mode or owner):
@@ -158,6 +160,8 @@ For maintainers. The version in `Cargo.toml` is the plain `X.Y.Z`. A tag `vX.Y.Z
 creates a GitHub pre-release; a tag `vX.Y.Z` does the same, then publishes to crates.io through the GitHub
 environment `crates-io` with crates.io Trusted Publishing (OIDC, no stored token). `.github/workflows/release.yml`
 fails if the tag does not match `Cargo.toml` or if `CHANGELOG.md` has no section for a final tag.
+A final tag also publishes `server.json` to the [MCP Registry](https://registry.modelcontextprotocol.io) through
+GitHub OIDC; `server.json` must carry the same version as `Cargo.toml`.
 
 mcp-lazy-gateway is developed with [sessions](https://abt.nz/sessions/en/), a shared memory and task list for AI agents.
 

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.abt-nz/mcp-lazy-gateway",
+  "title": "MCP Lazy Gateway",
+  "description": "One stdio server, four tools, any number of child MCP servers on demand; policy and audit log.",
+  "websiteUrl": "https://abt.nz/mcp-lazy-gateway/en/docs/",
+  "repository": {
+    "url": "https://github.com/abt-nz/mcp-lazy-gateway",
+    "source": "github"
+  },
+  "version": "0.4.1",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "mcp-lazy-gateway",
+      "version": "0.4.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

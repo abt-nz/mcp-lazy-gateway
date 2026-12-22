@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A final release is also published to the official MCP Registry as `io.github.abt-nz/mcp-lazy-gateway`
+  (cargo package, `server.json`).
+
 ## [0.4.1] - 2026-12-16
 
 ### Changed
