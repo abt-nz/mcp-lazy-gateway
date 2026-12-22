@@ -987,8 +987,8 @@ fn server_json_description_fits_the_registry_limit() {
     let d = s["description"].as_str().expect("description");
     assert_eq!(
         d,
-        "One stdio server, four tools, any number of child MCP servers on demand; \
-         policy and audit log."
+        "Use many MCP servers without filling your agent's context: four tools, \
+         servers start on demand."
     );
     assert!(d.chars().count() <= 100, "{}", d.chars().count());
 }

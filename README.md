@@ -1,5 +1,7 @@
 # mcp-lazy-gateway
 
+[![abt-nz/mcp-lazy-gateway MCP server](https://glama.ai/mcp/servers/abt-nz/mcp-lazy-gateway/badges/score.svg)](https://glama.ai/mcp/servers/abt-nz/mcp-lazy-gateway)
+
 A stdio MCP server that sits between an MCP client (built and tested for Claude Code) and any number of
 child MCP servers. The client sees exactly **four tools with static descriptions**, however many children
 and tools you have behind them. Children are connected **lazily**, on first use, and only the tools you ask

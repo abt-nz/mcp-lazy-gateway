@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.abt-nz/mcp-lazy-gateway",
   "title": "MCP Lazy Gateway",
-  "description": "One stdio server, four tools, any number of child MCP servers on demand; policy and audit log.",
+  "description": "Use many MCP servers without filling your agent's context: four tools, servers start on demand.",
   "websiteUrl": "https://abt.nz/mcp-lazy-gateway/en/docs/",
   "repository": {
     "url": "https://github.com/abt-nz/mcp-lazy-gateway",
