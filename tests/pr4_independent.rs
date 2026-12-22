@@ -1208,7 +1208,10 @@ fn publish_registry_pins_and_verifies_the_publisher_before_running_it() {
     assert!(extract < login && login < publish);
     let line = p[check..].lines().next().unwrap_or("");
     assert!(line.contains("-c") || line.contains("--check"), "{line}");
-    assert!(!line.contains("||"), "the check must not be ignored: {line}");
+    assert!(
+        !line.contains("||"),
+        "the check must not be ignored: {line}"
+    );
 }
 
 #[test]
