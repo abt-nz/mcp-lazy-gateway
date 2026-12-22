@@ -1057,11 +1057,8 @@ fn readme_and_changelog_describe_the_registry_release() {
         assert!(releasing.contains(needle), "Releasing lacks {needle:?}");
     }
     let changelog = root_file("CHANGELOG.md");
-    let unreleased = changelog
-        .split_once("## [Unreleased]")
-        .map(|(_, t)| t.split("\n## [").next().unwrap_or(t))
-        .expect("CHANGELOG has [Unreleased]");
-    assert!(unreleased.contains("MCP Registry"), "{unreleased}");
+    // The whole file: a release moves the entry out of [Unreleased].
+    assert!(changelog.contains("MCP Registry"));
 }
 
 #[test]

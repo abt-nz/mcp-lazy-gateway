@@ -344,5 +344,6 @@ jobs:
           tar -C "$RUNNER_TEMP" -xzf "$archive" mcp-publisher
       - name: Log in to the MCP Registry (GitHub OIDC)
         run: '"$RUNNER_TEMP/mcp-publisher" login github-oidc'
+      # --skip-existing: a re-run after a success passes if the stored record is identical.
       - name: Publish server.json
-        run: '"$RUNNER_TEMP/mcp-publisher" publish'
+        run: '"$RUNNER_TEMP/mcp-publisher" publish --skip-existing'
