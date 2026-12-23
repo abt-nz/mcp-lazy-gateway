@@ -7,6 +7,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The MCP Registry description now says what the gateway is for.
+
 ## [0.4.2] - 2026-12-22
 
 ### Added
