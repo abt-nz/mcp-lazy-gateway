@@ -414,9 +414,7 @@ pub enum ChildRequest {
         args: Option<Map<String, Value>>,
     },
     /// `resources/read`; the URI goes out verbatim.
-    ReadResource {
-        uri: String,
-    },
+    ReadResource { uri: String },
 }
 
 impl ChildRequest {

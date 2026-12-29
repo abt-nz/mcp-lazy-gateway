@@ -116,8 +116,8 @@ async fn resources_read_over_the_real_binary() {
     assert_eq!(tools.len(), 4);
 
     let call = |name: &'static str, args: Value| {
-        let params = CallToolRequestParams::new(name)
-            .with_arguments(args.as_object().unwrap().clone());
+        let params =
+            CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
         let peer = client.peer().clone();
         async move { serde_json::to_value(peer.call_tool(params).await.unwrap()).unwrap() }
     };
