@@ -16,6 +16,7 @@ pub mod policy;
 pub mod policycli;
 pub mod profilecli;
 pub mod registry;
+pub mod resources;
 pub mod scrub;
 pub mod server;
 pub mod validate;

@@ -1,5 +1,6 @@
-//! One child server: lazy connection, tool cache, circuit breaker, the single `tools/call`
-//! primitive and the rmcp client handler that refuses everything a child may ask of us.
+//! One child server: lazy connection, tool cache, circuit breaker, the single `tools/call` /
+//! `resources/read` primitive and the rmcp client handler that refuses everything a child may
+//! ask of us.
 //!
 //! Replay rule: a call is "sent" once it was handed to the transport and is never sent
 //! again by the gateway. The only resend is rmcp's own re-initialize-and-resend-once after
@@ -23,7 +24,8 @@ use rmcp::model::{
     CallToolRequestParams, CancelledNotificationParam, ClientCapabilities, ClientConfig,
     ClientRequest, CreateMessageRequestParams, CreateMessageResult, ElicitRequestParams,
     ElicitResult, ErrorCode, Implementation, ListRootsResult, ListToolsRequest,
-    LoggingMessageNotificationParam, ProgressNotificationParam, Request, ServerResult,
+    LoggingMessageNotificationParam, ProgressNotificationParam, ReadResourceRequestParams, Request,
+    ServerResult,
 };
 use rmcp::service::{
     NotificationContext, Peer, PeerRequestOptions, RequestContext, RoleClient, RunningService,
@@ -46,6 +48,7 @@ use crate::oauth::flow::LoginOrigin;
 use crate::oauth::transport::BearerClient;
 use crate::oauth::urls;
 use crate::oauth::{AuthFailure, LoginReason, OAuthEnv, OAuthServer};
+use crate::resources::RESOURCES_READ;
 use crate::scrub::Scrubber;
 
 /// Tunables shared by all children of a gateway.
@@ -377,7 +380,8 @@ const BASELINE_ENV: [&str; 7] = [
 /// A call outcome as seen at the transport level.
 #[derive(Debug)]
 pub enum SendOutcome {
-    /// `tools/call` result as JSON (`content`, `structuredContent`, `isError`, `_meta`).
+    /// The result as JSON: of `tools/call` (`content`, `structuredContent`, `isError`,
+    /// `_meta`) or of `resources/read` (`contents`, `_meta`).
     Done(Value),
     /// The child answered with a JSON-RPC error.
     ChildRpcError(String),
@@ -402,6 +406,44 @@ pub enum SendOutcome {
     },
 }
 
+/// The one request [`ChildSlot::send_call`] hands to the child.
+#[derive(Debug)]
+pub enum ChildRequest {
+    Tool {
+        name: String,
+        args: Option<Map<String, Value>>,
+    },
+    /// `resources/read`; the URI goes out verbatim.
+    ReadResource {
+        uri: String,
+    },
+}
+
+impl ChildRequest {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Tool { .. } => "tools/call",
+            Self::ReadResource { .. } => RESOURCES_READ,
+        }
+    }
+
+    fn into_client_request(self) -> ClientRequest {
+        match self {
+            Self::Tool { name, args } => {
+                let mut params = CallToolRequestParams::new(name);
+                if let Some(a) = args {
+                    params = params.with_arguments(a);
+                }
+                ClientRequest::CallToolRequest(Request::new(params))
+            }
+            Self::ReadResource { uri } => {
+                let params = ReadResourceRequestParams::new(uri);
+                ClientRequest::ReadResourceRequest(Request::new(params))
+            }
+        }
+    }
+}
+
 pub type CancelFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub struct ChildSlot {
@@ -416,6 +458,8 @@ pub struct ChildSlot {
     breaker: Mutex<Breaker>,
     last_error: Mutex<Option<String>>,
     instructions: Mutex<Option<String>>,
+    /// The child advertised resources at the last connect.
+    resources: AtomicBool,
     resolver: HeaderResolver,
     progress: Arc<ProgressMap>,
     retired: AtomicBool,
@@ -485,6 +529,7 @@ impl ChildSlot {
             breaker: Mutex::new(Breaker::default()),
             last_error: Mutex::new(None),
             instructions: Mutex::new(None),
+            resources: AtomicBool::new(false),
             resolver,
             progress: Arc::new(Mutex::new(ProgressRouter::default())),
             retired: AtomicBool::new(false),
@@ -598,6 +643,11 @@ impl ChildSlot {
             .clone()
     }
 
+    /// Whether the child advertised resources at the last connect (false before the first).
+    pub fn has_resources(&self) -> bool {
+        self.resources.load(Ordering::SeqCst)
+    }
+
     /// The cached tool list, unless it is absent or invalidated by `list_changed`.
     pub fn cached_tools(&self) -> Option<Arc<Vec<Value>>> {
         if self.tools_dirty.load(Ordering::SeqCst) {
@@ -670,6 +720,10 @@ impl ChildSlot {
                     .on_success();
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let info = conn.peer.peer_info();
+                let resources = info
+                    .as_ref()
+                    .is_some_and(|i| i.capabilities.resources.is_some());
+                self.resources.store(resources, Ordering::SeqCst);
                 *self.instructions.lock().unwrap_or_else(|e| e.into_inner()) =
                     info.and_then(|i| i.instructions.clone());
                 self.tools_dirty.store(false, Ordering::SeqCst);
@@ -1208,17 +1262,15 @@ impl ChildSlot {
         self.fetch_tools(&peer, deadline, login).await
     }
 
-    // ----- tools/call ----------------------------------------------------------------
+    // ----- tools/call, resources/read ------------------------------------------------
 
-    /// Hand one `tools/call` to the transport and wait for the outcome. The gateway never
-    /// sends it twice. On timeout, upstream cancel or shutdown a `notifications/cancelled`
-    /// goes to the child.
-    #[allow(clippy::too_many_arguments)]
+    /// Hand one request (`tools/call` or `resources/read`) to the transport and wait for the
+    /// outcome. The gateway never sends it twice. On timeout, upstream cancel or shutdown a
+    /// `notifications/cancelled` goes to the child.
     pub async fn send_call(
         &self,
         peer: &Peer<RoleClient>,
-        tool: &str,
-        args: Option<Map<String, Value>>,
+        req: ChildRequest,
         deadline: Instant,
         mut cancel: CancelFuture,
         mut shutdown: watch::Receiver<bool>,
@@ -1227,11 +1279,8 @@ impl ChildSlot {
         let epoch = self.conn_epoch.load(Ordering::SeqCst);
         // The token this call goes out with; a 401 for it asks for a refresh of that token.
         let token_used = self.oauth.as_ref().and_then(|o| o.current_token());
-        let mut params = CallToolRequestParams::new(tool.to_string());
-        if let Some(a) = args {
-            params = params.with_arguments(a);
-        }
-        let req = ClientRequest::CallToolRequest(Request::new(params));
+        let method = req.method();
+        let req = req.into_client_request();
         // rmcp attaches its own progressToken to every request it sends.
         let handle = match peer
             .send_request_with_option(req, PeerRequestOptions::no_options())
@@ -1252,7 +1301,7 @@ impl ChildSlot {
         let fut = handle.await_response();
         tokio::pin!(fut);
         let outcome = tokio::select! {
-            r = &mut fut => classify(r, self.oauth.is_some()),
+            r = &mut fut => classify(r, method, self.oauth.is_some()),
             _ = tokio::time::sleep_until(deadline) => SendOutcome::Timeout,
             _ = &mut cancel => SendOutcome::Cancelled,
             _ = async { let _ = shutdown.wait_for(|v| *v).await; } => SendOutcome::Aborted,
@@ -1346,12 +1395,16 @@ impl ChildSlot {
     }
 }
 
-fn classify(r: Result<ServerResult, ServiceError>, oauth: bool) -> SendOutcome {
+fn classify(r: Result<ServerResult, ServiceError>, method: &str, oauth: bool) -> SendOutcome {
     match r {
-        Ok(ServerResult::CallToolResult(res)) => {
+        // The guards: a result of the other request's type stays an error.
+        Ok(ServerResult::CallToolResult(res)) if method != RESOURCES_READ => {
             SendOutcome::Done(serde_json::to_value(&res).unwrap_or(Value::Null))
         }
-        Ok(_) => SendOutcome::TransportError("unexpected response type to tools/call".into()),
+        Ok(ServerResult::ReadResourceResult(res)) if method == RESOURCES_READ => {
+            SendOutcome::Done(serde_json::to_value(&res).unwrap_or(Value::Null))
+        }
+        Ok(_) => SendOutcome::TransportError(format!("unexpected response type to {method}")),
         Err(ServiceError::McpError(e)) => SendOutcome::ChildRpcError(e.to_string()),
         Err(ServiceError::TransportClosed) => {
             SendOutcome::TransportError("connection to the child closed".into())
