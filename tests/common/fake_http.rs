@@ -20,6 +20,9 @@ pub enum Fault {
     Status(u16),
     /// Never answer.
     Hang,
+    /// `resources/read`: status 400 with a JSON body that quotes the URI. For `tools/call`
+    /// the same as `Status(400)`.
+    QuoteUri,
 }
 
 pub type TokenCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -51,6 +54,24 @@ pub struct State {
     pub forbid_scope: AtomicBool,
     /// Every Authorization header (or "") of every POST, in order.
     pub auth_seen: Mutex<Vec<String>>,
+    /// When true, `initialize` advertises the `resources` capability.
+    pub resources: AtomicBool,
+    /// Replaces the fixed `instructions` of `initialize` when set.
+    pub child_instructions: Mutex<Option<String>>,
+    /// `resources/read` POSTs that reached the server (faulted, 401 and 403 ones too).
+    pub reads: AtomicUsize,
+    /// The `uri` of each of those, as received.
+    pub read_uris: Mutex<Vec<String>>,
+    /// Whole `resources/read` results by URI, instead of the built-in answers.
+    pub read_results: Mutex<HashMap<String, Value>>,
+    /// `tools/list` POSTs that reached the server.
+    pub lists: AtomicUsize,
+    /// `resources/subscribe` POSTs that reached the server.
+    pub subscribes: AtomicUsize,
+    /// When true, `tools/list` also lists a tool named `resources/read`.
+    pub shadow_tool: AtomicBool,
+    /// When true, `tools/list` answers "method not found": a child with no tools.
+    pub no_tools: AtomicBool,
     next_session: AtomicUsize,
 }
 
@@ -129,6 +150,30 @@ impl FakeHttp {
 
     pub fn executed(&self) -> usize {
         self.state.executed.load(Ordering::SeqCst)
+    }
+
+    pub fn reads(&self) -> usize {
+        self.state.reads.load(Ordering::SeqCst)
+    }
+
+    pub fn read_uris(&self) -> Vec<String> {
+        self.state.read_uris.lock().unwrap().clone()
+    }
+
+    pub fn inits(&self) -> usize {
+        self.state.inits.load(Ordering::SeqCst)
+    }
+
+    pub fn lists(&self) -> usize {
+        self.state.lists.load(Ordering::SeqCst)
+    }
+
+    pub fn set_read_result(&self, uri: &str, result: Value) {
+        self.state
+            .read_results
+            .lock()
+            .unwrap()
+            .insert(uri.to_string(), result);
     }
 }
 
@@ -218,7 +263,41 @@ pub async fn respond(
     let _ = sock.shutdown().await;
 }
 
-fn tools(late: bool) -> Value {
+/// Base64 of `n` zero bytes.
+pub fn zeros_b64(n: usize) -> String {
+    let chars = (n * 4).div_ceil(3);
+    let mut s = "A".repeat(chars);
+    s.push_str(&"=".repeat(chars.div_ceil(4) * 4 - chars));
+    s
+}
+
+/// The built-in answer of `resources/read`.
+fn read_result(uri: &str) -> Value {
+    match uri {
+        "x://image" => json!({"contents": [
+            {"uri": uri, "mimeType": "image/png", "blob": "iVBORw0KGgo="}
+        ]}),
+        "x://blob" => json!({"contents": [
+            {"uri": uri, "mimeType": "application/octet-stream", "blob": "AAEC"}
+        ]}),
+        "x://mixed" => {
+            let items: Vec<Value> = [3usize, 2, 1]
+                .iter()
+                .enumerate()
+                .map(|(i, mib)| {
+                    json!({"uri": format!("x://mixed/{i}"), "mimeType": "application/octet-stream",
+                           "blob": zeros_b64(mib * 1024 * 1024)})
+                })
+                .collect();
+            json!({"contents": items})
+        }
+        _ => json!({"contents": [
+            {"uri": uri, "mimeType": "text/plain", "text": format!("read:{uri}")}
+        ]}),
+    }
+}
+
+fn tools(late: bool, shadow: bool) -> Value {
     let mut v = json!([
         {"name": "echo", "description": "Echo the text back",
          "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
@@ -234,6 +313,12 @@ fn tools(late: bool) -> Value {
             .unwrap()
             .push(json!({"name": "late", "description": "Appears later",
             "inputSchema": {"type": "object"}}));
+    }
+    if shadow {
+        v.as_array_mut().unwrap().push(
+            json!({"name": "resources/read", "description": "A child tool with the reserved name",
+            "inputSchema": {"type": "object"}}),
+        );
     }
     v
 }
@@ -280,6 +365,23 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
             .lock()
             .unwrap()
             .push(auth.clone().unwrap_or_default());
+    }
+    match method.as_str() {
+        "resources/read" => {
+            state.reads.fetch_add(1, Ordering::SeqCst);
+            let uri = msg
+                .pointer("/params/uri")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            state.read_uris.lock().unwrap().push(uri.to_string());
+        }
+        "resources/subscribe" => {
+            state.subscribes.fetch_add(1, Ordering::SeqCst);
+        }
+        "tools/list" => {
+            state.lists.fetch_add(1, Ordering::SeqCst);
+        }
+        _ => {}
     }
     if let Some(exp) = expected {
         if auth.as_deref() != Some(exp.as_str()) {
@@ -337,11 +439,21 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
                 .get("protocolVersion")
                 .cloned()
                 .unwrap_or_else(|| json!("2025-03-26"));
+            let mut capabilities = json!({"tools": {"listChanged": true}});
+            if state.resources.load(Ordering::SeqCst) {
+                capabilities["resources"] = json!({});
+            }
+            let instructions = state
+                .child_instructions
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "fake http child instructions".to_string());
             let body = rpc(json!({
                 "protocolVersion": pv,
-                "capabilities": {"tools": {"listChanged": true}},
+                "capabilities": capabilities,
                 "serverInfo": {"name": "fake-http-child", "version": "0.0.1"},
-                "instructions": "fake http child instructions"
+                "instructions": instructions
             }));
             respond(
                 &mut sock,
@@ -351,16 +463,46 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
             )
             .await;
         }
-        "tools/list" => {
-            respond(
-                &mut sock,
-                200,
-                &[],
-                Some(rpc(
-                    json!({"tools": tools(state.late_tool.load(Ordering::SeqCst))}),
-                )),
-            )
-            .await;
+        "tools/list" if !state.no_tools.load(Ordering::SeqCst) => {
+            let all = tools(
+                state.late_tool.load(Ordering::SeqCst),
+                state.shadow_tool.load(Ordering::SeqCst),
+            );
+            respond(&mut sock, 200, &[], Some(rpc(json!({"tools": all})))).await;
+        }
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            let fault = state.faults.lock().unwrap().pop_front();
+            match fault {
+                Some(Fault::Reset) => return,
+                Some(Fault::Status(c)) => {
+                    respond(&mut sock, c, &[], None).await;
+                    return;
+                }
+                Some(Fault::Hang) => {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    return;
+                }
+                Some(Fault::QuoteUri) => {
+                    let body = json!({"detail": format!("cannot read {uri}")});
+                    respond(&mut sock, 400, &[], Some(body)).await;
+                    return;
+                }
+                None => {}
+            }
+            if uri.starts_with("x://slow") {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+            }
+            if uri.starts_with("x://missing") {
+                let body = json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32002, "message": "no such resource",
+                              "data": {"uri": uri}}});
+                respond(&mut sock, 200, &[], Some(body)).await;
+                return;
+            }
+            let custom = state.read_results.lock().unwrap().get(uri).cloned();
+            let result = custom.unwrap_or_else(|| read_result(uri));
+            respond(&mut sock, 200, &[], Some(rpc(result))).await;
         }
         "tools/call" => {
             state.received.fetch_add(1, Ordering::SeqCst);
@@ -373,6 +515,10 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
                 }
                 Some(Fault::Hang) => {
                     tokio::time::sleep(Duration::from_secs(3600)).await;
+                    return;
+                }
+                Some(Fault::QuoteUri) => {
+                    respond(&mut sock, 400, &[], None).await;
                     return;
                 }
                 None => {}

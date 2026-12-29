@@ -16,12 +16,15 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::audit::{AuditSink, CallRecord, Outcome, ReloadRecord};
-use crate::child::{CancelFuture, ChildSlot, Deps, Knobs, LoginStart, ProgressMsg, SendOutcome};
+use crate::child::{
+    CancelFuture, ChildRequest, ChildSlot, Deps, Knobs, LoginStart, ProgressMsg, SendOutcome,
+};
 use crate::config::{self, Reload, Reloader, ServerConfig, Snapshot, Transport};
 use crate::error::{cap_chars, AuthHint, GwError};
 use crate::log::ProfileLog;
 use crate::logview;
 use crate::registry::Registry;
+use crate::resources::{self, RESOURCES_READ};
 use crate::scrub::Scrubber;
 use crate::validate::{validate, Validation};
 
@@ -30,8 +33,9 @@ pub const DEFAULT_TIMEOUT_S: u64 = 600;
 /// Connect timeout used by `mcp_tools(refresh=true)`.
 pub const REFRESH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DESC_CAP: usize = 200;
-const INSTRUCTIONS_CAP: usize = 2000;
+const INSTRUCTIONS_CAP: usize = 8000;
 const META_KEY: &str = "mcp-lazy-gateway";
+const READ_DETAIL: &str = "detail withheld: it may quote the resource URI";
 
 /// Per server: `Some(Ok(tools))` checked, `Some(Err)` failed, `None` not checked.
 type Checked = Option<Result<Arc<Vec<Value>>, GwError>>;
@@ -379,6 +383,30 @@ impl Gateway {
             .unwrap_or(DEFAULT_TIMEOUT_S)
     }
 
+    /// The detail of a failed request for the audit record. Transport and auth texts can
+    /// quote the child's HTTP body or header, so for a read they could hold the URI.
+    fn audit_detail(&self, is_read: bool, m: &str) -> String {
+        if is_read {
+            READ_DETAIL.to_string()
+        } else {
+            self.sc(m)
+        }
+    }
+
+    /// How to read resources, for a server known to have them when the policy allows it.
+    fn resources_hint(snap: &Snapshot, name: &str, slot: Option<&ChildSlot>) -> Option<String> {
+        (slot.is_some_and(ChildSlot::has_resources) && snap.is_allowed(name, RESOURCES_READ))
+            .then(|| resources::hint(name))
+    }
+
+    /// One server's entry of an mcp_tools answer, with the resources hint when there is one.
+    fn with_hint(mut entry: Value, hint: Option<String>) -> Value {
+        if let Some(hint) = hint {
+            entry["resourcesHint"] = Value::String(hint);
+        }
+        entry
+    }
+
     // ----- mcp_servers ---------------------------------------------------------------
 
     /// The children of the active profile; never forces a connect.
@@ -433,7 +461,7 @@ impl Gateway {
                 }
                 None => Value::Null,
             };
-            list.push(json!({
+            let mut entry = json!({
                 "name": name,
                 "description": self.sc(&Self::desc_of(Some(cfg))),
                 "prod": cfg.prod,
@@ -444,7 +472,11 @@ impl Gateway {
                 "state": self.sc(&state),
                 "instructions": instructions,
                 "toolsCached": tools.as_ref().map(|t| t.len()),
-            }));
+            });
+            if let Some(hint) = Self::resources_hint(&snap, name, slot.as_deref()) {
+                entry["resourcesHint"] = Value::String(hint);
+            }
+            list.push(entry);
         }
         let mut out = json!({
             "profile": snap.profile,
@@ -528,7 +560,18 @@ impl Gateway {
         if let Some(s) = &a.server {
             // A single named server that failed is an error reply with its name+description.
             if let Some(Some(Err(e))) = results.get(s) {
-                return self.gw_error_reply(s, snap.server(s), e);
+                let mut reply = self.gw_error_reply(s, snap.server(s), e);
+                // A failed tools/list says nothing about resources: keep the hint.
+                let slot = self.registry.peek(s);
+                if let Some(hint) = Self::resources_hint(&snap, s, slot.as_deref()) {
+                    let text = reply["content"][0]["text"]
+                        .as_str()
+                        .map(|t| format!("{t}\n[mcp-lazy-gateway] {hint}"));
+                    if let Some(text) = text {
+                        reply["content"][0]["text"] = Value::String(text);
+                    }
+                }
+                return reply;
             }
         }
 
@@ -550,19 +593,27 @@ impl Gateway {
                 continue;
             };
             let desc = self.sc(&Self::desc_of(Some(cfg)));
-            let state = self
-                .registry
-                .peek(name)
+            let slot = self.registry.peek(name);
+            let state = slot
+                .as_ref()
                 .map_or_else(|| "not yet connected".to_string(), |s| s.state());
+            // Known since the last connect, with or without a usable tool list.
+            let hint = Self::resources_hint(&snap, name, slot.as_deref());
             match res {
-                None => not_checked.push(json!({
-                    "server": name, "description": desc, "prod": cfg.prod,
-                    "state": self.sc(&state), "status": "not checked",
-                })),
-                Some(Err(e)) => servers_info.push(json!({
-                    "server": name, "description": desc, "prod": cfg.prod,
-                    "state": self.sc(&state), "error": self.sc(&e.message),
-                })),
+                None => {
+                    let info = json!({
+                        "server": name, "description": desc, "prod": cfg.prod,
+                        "state": self.sc(&state), "status": "not checked",
+                    });
+                    not_checked.push(Self::with_hint(info, hint));
+                }
+                Some(Err(e)) => {
+                    let info = json!({
+                        "server": name, "description": desc, "prod": cfg.prod,
+                        "state": self.sc(&state), "error": self.sc(&e.message),
+                    });
+                    servers_info.push(Self::with_hint(info, hint));
+                }
                 Some(Ok(tools)) => {
                     let mut hidden = 0usize;
                     for t in tools.iter() {
@@ -597,11 +648,26 @@ impl Gateway {
                         }
                         rows.entry(tname.to_string()).or_default().push(entry);
                     }
-                    servers_info.push(json!({
+                    let mut info = json!({
                         "server": name, "description": desc, "prod": cfg.prod,
                         "state": self.sc(&state), "toolsInServer": tools.len(),
                         "hiddenByPolicy": hidden,
-                    }));
+                    });
+                    // The child's instructions: only when one server is named and no schemas
+                    // are asked for, so they are not repeated on every call.
+                    let child_text = slot
+                        .as_ref()
+                        .filter(|_| a.server.is_some() && a.names.is_empty())
+                        .and_then(|s| s.instructions())
+                        .filter(|i| !i.is_empty());
+                    if let Some(text) = child_text {
+                        info["childInstructions"] = json!({
+                            "untrusted": true,
+                            "note": "written by the child server, not by the gateway",
+                            "text": cap_chars(&text, INSTRUCTIONS_CAP),
+                        });
+                    }
+                    servers_info.push(Self::with_hint(info, hint));
                 }
             }
         }
@@ -828,6 +894,16 @@ impl Gateway {
             )
         };
 
+        // A read's argument is checked before anything is connected.
+        let is_read = a.tool == RESOURCES_READ;
+        let read_uri = match is_read
+            .then(|| resources::uri_arg(a.args.as_ref()))
+            .transpose()
+        {
+            Ok(u) => u,
+            Err(m) => return not_sent(self, &GwError::gateway(m)),
+        };
+
         let Some((slot, _guard)) = self.registry.acquire(snap, server) else {
             let e = GwError::gateway("server is no longer in the active profile");
             return not_sent(self, &e);
@@ -872,55 +948,80 @@ impl Gateway {
             Ok(Ok(p)) => p,
         };
 
-        // The tool must be in the cache; if not, refresh once before saying "unknown".
-        let mut fetched = false;
-        let tools = match slot.cached_tools() {
-            Some(t) => t,
-            None => {
-                fetched = true;
-                let r = tokio::select! {
-                    biased;
-                    _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
-                    r = slot.fetch_tools(&peer, deadline, LoginStart::Allow) => r,
-                };
-                match r {
-                    Ok(t) => t,
-                    Err(e) => return not_sent(self, &e),
-                }
-            }
-        };
-        let mut tool_json = find_tool(&tools, &a.tool);
-        if tool_json.is_none() && !fetched {
-            let r = tokio::select! {
-                biased;
-                _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
-                r = slot.fetch_tools(&peer, deadline, LoginStart::Allow) => r,
-            };
-            match r {
-                Ok(t) => tool_json = find_tool(&t, &a.tool),
-                Err(e) => return not_sent(self, &e),
-            }
-        }
-        let Some(tool_json) = tool_json else {
-            let e = GwError::gateway(format!(
-                "unknown tool {:?} on this server (not sent); use mcp_tools(server=\"{server}\", refresh=true) to list its tools",
-                a.tool
-            ));
-            return not_sent(self, &e);
-        };
-
-        let note = match tool_json.get("inputSchema") {
-            Some(schema) => match validate(schema, &arg_value) {
-                Validation::Valid => "validated against the child's input schema".to_string(),
-                Validation::Skipped(why) => format!("NOT validated ({why})"),
-                Validation::Invalid(why) => {
-                    let e = GwError::gateway(format!(
-                        "arguments rejected by the tool's input schema (not sent): {why}"
-                    ));
+        let (request, note) = match read_uri {
+            Some(uri) => {
+                if !slot.has_resources() {
+                    let e = GwError::gateway(
+                        "this server does not offer resources (no resources capability); not sent",
+                    );
                     return not_sent(self, &e);
                 }
-            },
-            None => "NOT validated (the child gave no input schema)".to_string(),
+                (
+                    ChildRequest::ReadResource { uri },
+                    "NOT validated (resources/read has no input schema)".to_string(),
+                )
+            }
+            None => {
+                // The tool must be in the cache; if not, refresh once before saying "unknown".
+                let mut fetched = false;
+                let tools = match slot.cached_tools() {
+                    Some(t) => t,
+                    None => {
+                        fetched = true;
+                        let r = tokio::select! {
+                            biased;
+                            _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
+                            r = slot.fetch_tools(&peer, deadline, LoginStart::Allow) => r,
+                        };
+                        match r {
+                            Ok(t) => t,
+                            Err(e) => return not_sent(self, &e),
+                        }
+                    }
+                };
+                let mut tool_json = find_tool(&tools, &a.tool);
+                if tool_json.is_none() && !fetched {
+                    let r = tokio::select! {
+                        biased;
+                        _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
+                        r = slot.fetch_tools(&peer, deadline, LoginStart::Allow) => r,
+                    };
+                    match r {
+                        Ok(t) => tool_json = find_tool(&t, &a.tool),
+                        Err(e) => return not_sent(self, &e),
+                    }
+                }
+                let Some(tool_json) = tool_json else {
+                    let e = GwError::gateway(format!(
+                        "unknown tool {:?} on this server (not sent); use mcp_tools(server=\"{server}\", refresh=true) to list its tools",
+                        a.tool
+                    ));
+                    return not_sent(self, &e);
+                };
+
+                let note = match tool_json.get("inputSchema") {
+                    Some(schema) => match validate(schema, &arg_value) {
+                        Validation::Valid => {
+                            "validated against the child's input schema".to_string()
+                        }
+                        Validation::Skipped(why) => format!("NOT validated ({why})"),
+                        Validation::Invalid(why) => {
+                            let e = GwError::gateway(format!(
+                                "arguments rejected by the tool's input schema (not sent): {why}"
+                            ));
+                            return not_sent(self, &e);
+                        }
+                    },
+                    None => "NOT validated (the child gave no input schema)".to_string(),
+                };
+                (
+                    ChildRequest::Tool {
+                        name: a.tool.clone(),
+                        args: a.args.clone(),
+                    },
+                    note,
+                )
+            }
         };
 
         // Last check before the call is handed to the transport.
@@ -931,25 +1032,21 @@ impl Gateway {
         }
 
         let outcome = slot
-            .send_call(
-                &peer,
-                &a.tool,
-                a.args.clone(),
-                deadline,
-                cancel,
-                shutdown,
-                progress,
-            )
+            .send_call(&peer, request, deadline, cancel, shutdown, progress)
             .await;
         drop(permit);
 
         match outcome {
-            SendOutcome::Done(v) => {
+            SendOutcome::Done(mut v) => {
                 let child_error = v.get("isError").and_then(Value::as_bool).unwrap_or(false);
                 let n = nonce();
                 let (label, meta_entry) = self.label(server, cfg, &n, &note);
                 let mut content = vec![text_block(&label)];
-                if let Some(Value::Array(c)) = v.get("content") {
+                if is_read {
+                    if let Some(Value::Array(c)) = v.get_mut("contents").map(Value::take) {
+                        content.extend(resources::content_blocks(c, &n));
+                    }
+                } else if let Some(Value::Array(c)) = v.get("content") {
                     content.extend(c.iter().cloned());
                 }
                 let mut res = Map::new();
@@ -995,7 +1092,7 @@ impl Gateway {
                     cap_chars(&self.sc(&m), 300)
                 );
                 (
-                    Outcome::TransportError(self.sc(&m)),
+                    Outcome::TransportError(self.audit_detail(is_read, &m)),
                     self.error_reply(server, Some(cfg), "transport", &msg),
                 )
             }
@@ -1019,7 +1116,8 @@ impl Gateway {
                 scope,
                 refresh_failure,
             } => {
-                let outcome = Outcome::AuthRejected(cap_chars(&self.sc(&detail), 300));
+                let detail = self.audit_detail(is_read, &detail);
+                let outcome = Outcome::AuthRejected(cap_chars(&detail, 300));
                 let rejected = "the server refused this call with 401 (auth); the gateway did \
                                 not resend it.";
                 let e = match (scope, refresh_failure) {

@@ -7,8 +7,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `mcp_call` reads a resource of a child server: the reserved tool name `resources/read` with args
+  `{"uri": "..."}`. The URI goes to the child unchanged. The same `allow` / `deny` policy, timeouts and
+  audit apply under that name; the audit does not record the URI. One read returns at most 4 MiB of blob
+  data; a blob that would pass the limit is replaced by a note with its URI and size.
+- `mcp_tools` and `mcp_servers` say how to read resources (`resourcesHint`) for a connected server that
+  has them and whose policy allows it. Resource updates are not pushed through the gateway.
+- `mcp_tools` for one `server` without `names` returns the child's own instructions, marked as untrusted
+  (`childInstructions`).
+
 ### Changed
 
+- After the upgrade a server with `allow: ["*"]`, or without an `allow` list, also lets its resources be
+  read. `mcp-lazy-gateway policy deny <server> resources/read` closes it. An `allow` list that does not
+  match `resources/read` does not open it.
+- A child's instructions are cut at 8,000 characters instead of 2,000.
 - The MCP Registry description now says what the gateway is for.
 
 ## [0.4.2] - 2026-12-22

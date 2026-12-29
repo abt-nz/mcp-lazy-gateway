@@ -75,14 +75,34 @@ fn main() {
                     .get("protocolVersion")
                     .cloned()
                     .unwrap_or_else(|| json!("2025-03-26"));
+                let mut capabilities = json!({"tools": {"listChanged": true}});
+                if std::env::var_os("FAKE_RESOURCES").is_some() {
+                    capabilities["resources"] = json!({});
+                }
                 reply(json!({
                     "protocolVersion": pv,
-                    "capabilities": {"tools": {"listChanged": true}},
+                    "capabilities": capabilities,
                     "serverInfo": {"name": "fake-stdio-child", "version": "0.0.1"},
                     "instructions": "fake stdio child instructions"
                 }));
             }
             "ping" => reply(json!({})),
+            "resources/read" if std::env::var_os("FAKE_RESOURCES").is_some() => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                let item = match uri {
+                    "x://die" => std::process::exit(1),
+                    "x://image" => {
+                        json!({"uri": uri, "mimeType": "image/png", "blob": "iVBORw0KGgo="})
+                    }
+                    "x://blob" => {
+                        json!({"uri": uri, "mimeType": "application/octet-stream", "blob": "AAEC"})
+                    }
+                    _ => {
+                        json!({"uri": uri, "mimeType": "text/plain", "text": format!("read:{uri}")})
+                    }
+                };
+                reply(json!({"contents": [item]}));
+            }
             "tools/list" => {
                 let all = tool_defs(late);
                 let start = params

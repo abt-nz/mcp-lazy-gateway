@@ -45,6 +45,7 @@ pub fn matches_any(patterns: &[String], tool: &str) -> bool {
 }
 
 /// Effective permission of `tool` on `server`, given the active profile's override (if any).
+/// `tool` may be the reserved name `resources/read`.
 ///
 /// Override semantics: a missing override `allow` adds no restriction; a present one
 /// (even empty) must match; override `deny` always applies.

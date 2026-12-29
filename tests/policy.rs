@@ -183,3 +183,47 @@ fn prod_glob_in_deny_ok_and_exact_allow_ok() {
 fn non_prod_glob_in_allow_is_fine() {
     assert!(one(r#","allow":["get_*"]"#).is_allowed("s", "get_a"));
 }
+
+#[test]
+fn resources_read_follows_the_same_globs() {
+    for open in [
+        "",
+        r#","allow":["*"]"#,
+        r#","allow":["resources/*"]"#,
+        r#","allow":["resources/read"]"#,
+        r#","prod":true,"allow":["get_x","resources/read"]"#,
+    ] {
+        assert!(one(open).is_allowed("s", "resources/read"), "{open}");
+    }
+    for closed in [
+        r#","allow":[]"#,
+        r#","allow":["get_x"]"#,
+        r#","allow":["read"]"#,
+        r#","deny":["resources/read"]"#,
+        r#","allow":["*"],"deny":["resources/*"]"#,
+        r#","allow":["*"],"deny":["*/read"]"#,
+        r#","allow":["resources/read"],"deny":["*"]"#,
+    ] {
+        assert!(!one(closed).is_allowed("s", "resources/read"), "{closed}");
+    }
+}
+
+#[test]
+fn a_profile_override_narrows_resources_read_and_never_widens_it() {
+    let allowed = |server: &str, ov: &str| {
+        let servers = format!(r#"{{"s":{}}}"#, http(server));
+        let profiles = format!(r#"{{"p":{{"servers":["s"],"overrides":{{"s":{ov}}}}}}}"#);
+        snap(&servers, &profiles, Some("p"))
+            .unwrap()
+            .is_allowed("s", "resources/read")
+    };
+    let star = r#","allow":["*"]"#;
+    assert!(allowed(star, "{}"));
+    assert!(allowed(star, r#"{"allow":["resources/read"]}"#));
+    assert!(!allowed(star, r#"{"allow":["get_x"]}"#));
+    assert!(!allowed(star, r#"{"deny":["resources/read"]}"#));
+    assert!(!allowed(
+        r#","allow":["get_x"]"#,
+        r#"{"allow":["resources/read"]}"#
+    ));
+}
