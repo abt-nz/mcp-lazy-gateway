@@ -399,6 +399,14 @@ impl Gateway {
             .then(|| resources::hint(name))
     }
 
+    /// One server's entry of an mcp_tools answer, with the resources hint when there is one.
+    fn with_hint(mut entry: Value, hint: Option<String>) -> Value {
+        if let Some(hint) = hint {
+            entry["resourcesHint"] = Value::String(hint);
+        }
+        entry
+    }
+
     // ----- mcp_servers ---------------------------------------------------------------
 
     /// The children of the active profile; never forces a connect.
@@ -552,7 +560,18 @@ impl Gateway {
         if let Some(s) = &a.server {
             // A single named server that failed is an error reply with its name+description.
             if let Some(Some(Err(e))) = results.get(s) {
-                return self.gw_error_reply(s, snap.server(s), e);
+                let mut reply = self.gw_error_reply(s, snap.server(s), e);
+                // A failed tools/list says nothing about resources: keep the hint.
+                let slot = self.registry.peek(s);
+                if let Some(hint) = Self::resources_hint(&snap, s, slot.as_deref()) {
+                    let text = reply["content"][0]["text"]
+                        .as_str()
+                        .map(|t| format!("{t}\n[mcp-lazy-gateway] {hint}"));
+                    if let Some(text) = text {
+                        reply["content"][0]["text"] = Value::String(text);
+                    }
+                }
+                return reply;
             }
         }
 
@@ -578,15 +597,23 @@ impl Gateway {
             let state = slot
                 .as_ref()
                 .map_or_else(|| "not yet connected".to_string(), |s| s.state());
+            // Known since the last connect, with or without a usable tool list.
+            let hint = Self::resources_hint(&snap, name, slot.as_deref());
             match res {
-                None => not_checked.push(json!({
-                    "server": name, "description": desc, "prod": cfg.prod,
-                    "state": self.sc(&state), "status": "not checked",
-                })),
-                Some(Err(e)) => servers_info.push(json!({
-                    "server": name, "description": desc, "prod": cfg.prod,
-                    "state": self.sc(&state), "error": self.sc(&e.message),
-                })),
+                None => {
+                    let info = json!({
+                        "server": name, "description": desc, "prod": cfg.prod,
+                        "state": self.sc(&state), "status": "not checked",
+                    });
+                    not_checked.push(Self::with_hint(info, hint));
+                }
+                Some(Err(e)) => {
+                    let info = json!({
+                        "server": name, "description": desc, "prod": cfg.prod,
+                        "state": self.sc(&state), "error": self.sc(&e.message),
+                    });
+                    servers_info.push(Self::with_hint(info, hint));
+                }
                 Some(Ok(tools)) => {
                     let mut hidden = 0usize;
                     for t in tools.iter() {
@@ -626,9 +653,6 @@ impl Gateway {
                         "state": self.sc(&state), "toolsInServer": tools.len(),
                         "hiddenByPolicy": hidden,
                     });
-                    if let Some(hint) = Self::resources_hint(&snap, name, slot.as_deref()) {
-                        info["resourcesHint"] = Value::String(hint);
-                    }
                     // The child's instructions: only when one server is named and no schemas
                     // are asked for, so they are not repeated on every call.
                     let child_text = slot
@@ -643,7 +667,7 @@ impl Gateway {
                             "text": cap_chars(&text, INSTRUCTIONS_CAP),
                         });
                     }
-                    servers_info.push(info);
+                    servers_info.push(Self::with_hint(info, hint));
                 }
             }
         }

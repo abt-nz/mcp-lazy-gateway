@@ -957,6 +957,10 @@ async fn the_hint_follows_a_connect_by_mcp_call_and_the_profile_policy() {
     assert!(!is_error(&read(&h, "web", "x://a").await));
     let v = json_of(&h.gw.servers().await);
     assert_eq!(v["servers"][0]["resourcesHint"], hint("web"));
+    // No tool list yet: the server is "not checked", and its resources are still known.
+    let v = listed(&h, ToolsArgs::default()).await;
+    assert_eq!(v["notChecked"][0]["state"], "connected", "{v}");
+    assert_eq!(v["notChecked"][0]["resourcesHint"], hint("web"), "{v}");
 
     let config = json!({
         "servers": {"web": http_server(&fake.url(), json!({"allow": ["*"]}))},
@@ -970,6 +974,31 @@ async fn the_hint_follows_a_connect_by_mcp_call_and_the_profile_policy() {
     let v = json_of(&h.gw.servers().await);
     assert_eq!(v["servers"][0]["state"], "connected");
     assert!(v["servers"][0].get("resourcesHint").is_none(), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hint_stays_when_tools_list_fails() {
+    let fake = child().await;
+    fake.state.no_tools.store(true, Ordering::SeqCst);
+    let h = web(&fake, json!({}));
+
+    let reply = h.gw.tools(of_server("web")).await;
+    assert!(is_error(&reply), "{reply}");
+    let text = text_of(&reply);
+    assert!(text.contains("tools/list failed"), "{text}");
+    assert!(text.ends_with(&hint("web")), "{text}");
+
+    let args = ToolsArgs {
+        refresh: true,
+        ..Default::default()
+    };
+    let v = listed(&h, args).await;
+    let e = entry(&v, "server", "web");
+    assert!(
+        e["error"].as_str().unwrap().contains("tools/list failed"),
+        "{e}"
+    );
+    assert_eq!(e["resourcesHint"], hint("web"));
 }
 
 /// A connected gateway on a child with these instructions, and the reply of mcp_tools for

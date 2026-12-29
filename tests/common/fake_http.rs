@@ -70,6 +70,8 @@ pub struct State {
     pub subscribes: AtomicUsize,
     /// When true, `tools/list` also lists a tool named `resources/read`.
     pub shadow_tool: AtomicBool,
+    /// When true, `tools/list` answers "method not found": a child with no tools.
+    pub no_tools: AtomicBool,
     next_session: AtomicUsize,
 }
 
@@ -461,7 +463,7 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
             )
             .await;
         }
-        "tools/list" => {
+        "tools/list" if !state.no_tools.load(Ordering::SeqCst) => {
             let all = tools(
                 state.late_tool.load(Ordering::SeqCst),
                 state.shadow_tool.load(Ordering::SeqCst),
