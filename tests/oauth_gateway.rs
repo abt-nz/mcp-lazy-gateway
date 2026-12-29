@@ -358,6 +358,58 @@ async fn t_g15_a_mid_call_401_without_a_challenge_is_not_replayed_either() {
     mid_call_rejection(&rig).await;
 }
 
+/// The same for a `resources/read`: sent once, never resent, and the audit detail is fixed
+/// text, so it cannot quote the URI.
+async fn mid_read_rejection(rig: &Rig) {
+    rig.web.state.resources.store(true, Ordering::SeqCst);
+    rig.seed_client();
+    let (a, _) = rig.seed_live(3600);
+    let uri = "x://doc/uri-canary-401";
+    let read = || rig.h.call("srv", "resources/read", json!({"uri": uri}));
+    let r1 = read().await;
+    assert!(!is_error(&r1), "{r1}");
+    let (reads0, inits0) = (rig.web.reads(), rig.inits());
+    rig.fake.revoke(&a);
+    let r = read().await;
+    assert!(is_error(&r), "{r}");
+    assert_eq!(class_of(&r), "auth");
+    assert!(text_of(&r).contains("did not resend"), "{r}");
+    assert_eq!(rig.web.reads() - reads0, 1, "the read was sent once");
+    assert_eq!(rig.fake.grant_count("refresh_token"), 1);
+    assert_eq!(auth_rejected_calls(&rig.h.audit), 1);
+    let ev = rig.h.audit.events();
+    assert!(
+        ev.iter().any(|e| matches!(
+            e,
+            Event::Finished(rec, Outcome::AuthRejected(d))
+                if rec.tool == "resources/read"
+                    && d == "detail withheld: it may quote the resource URI"
+        )),
+        "{ev:?}"
+    );
+    assert!(!format!("{ev:?}").contains("uri-canary"), "{ev:?}");
+    assert!(!rig.h.log_text().contains("uri-canary"));
+    assert_eq!(rig.failures(), 0);
+    let r3 = read().await;
+    assert!(!is_error(&r3), "{r3}");
+    assert_eq!(rig.inits(), inits0 + 1, "the next read reconnected");
+    assert_eq!(rig.web.reads() - reads0, 2);
+}
+
+#[tokio::test]
+async fn a_read_answered_401_refreshes_and_is_not_resent() {
+    let rig = Rig::build(json!({"auth": "oauth", "allow": ["*"]}), json!({})).await;
+    rig.web.set_www_authenticate(Some("Bearer realm=\"mcp\""));
+    mid_read_rejection(&rig).await;
+}
+
+#[tokio::test]
+async fn a_read_answered_401_without_a_challenge_is_not_resent_either() {
+    let rig = Rig::build(json!({"auth": "oauth", "allow": ["*"]}), json!({})).await;
+    rig.web.set_www_authenticate(None);
+    mid_read_rejection(&rig).await;
+}
+
 #[tokio::test]
 async fn t_g6_a_mid_call_401_with_a_rejected_refresh_asks_for_a_login() {
     let rig = Rig::new().await;
