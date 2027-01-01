@@ -319,8 +319,7 @@ impl ServerHandler for GatewayServer {
                         let reply = self.gw.call(a, cancel, progress).await;
                         if background {
                             let server = args.get("server").and_then(Value::as_str);
-                            let reply =
-                                tagged_result(&self.gw, reply, server, FOREGROUND_SUFFIX)?;
+                            let reply = tagged_result(&self.gw, reply, server, FOREGROUND_SUFFIX)?;
                             return to_result(reply);
                         }
                         reply
