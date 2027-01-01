@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod authcli;
+pub mod background;
 pub mod child;
 pub mod config;
 pub mod error;

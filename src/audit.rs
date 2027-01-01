@@ -50,6 +50,8 @@ pub struct CallRecord {
     pub tool: String,
     pub arg_keys: Vec<String>,
     pub arg_bytes: usize,
+    /// The task id of a background call.
+    pub task_id: Option<String>,
 }
 
 /// How a call ended.
@@ -384,7 +386,7 @@ impl FileAudit {
     }
 
     fn call_data(&self, rec: &CallRecord) -> Value {
-        json!({
+        let mut data = json!({
             "call_id": rec.call_id,
             "server": self.sc(&rec.server),
             "prod": rec.prod,
@@ -392,7 +394,13 @@ impl FileAudit {
             "tool": self.sc(&rec.tool),
             "arg_keys": rec.arg_keys.iter().map(|k| self.sc(k)).collect::<Vec<_>>(),
             "arg_bytes": rec.arg_bytes,
-        })
+        });
+        // Only when set: records of ordinary calls keep their exact members.
+        if let Some(id) = &rec.task_id {
+            data["background"] = json!(true);
+            data["task_id"] = json!(id);
+        }
+        data
     }
 }
 
@@ -583,6 +591,7 @@ mod tests {
             tool: "get_page".into(),
             arg_keys: vec!["id".into()],
             arg_bytes: 9,
+            task_id: None,
         }
     }
 

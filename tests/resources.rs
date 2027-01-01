@@ -197,7 +197,7 @@ fn mcp_call_describes_resources_read_briefly_and_there_is_no_fifth_tool() {
         .keys()
         .collect();
     props.sort();
-    assert_eq!(props, ["args", "server", "tool"]);
+    assert_eq!(props, ["args", "background", "server", "tool"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
