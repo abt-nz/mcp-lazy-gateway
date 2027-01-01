@@ -42,6 +42,12 @@ fn tool_defs(late: bool) -> Vec<Value> {
                                       "properties": {"uri": {"type": "string"}, "meta": {"type": "object"}}}}),
         );
     }
+    if std::env::var_os("FAKE_RECORD").is_some() {
+        v.push(
+            json!({"name": "hang", "description": "Never answers, keeps reading",
+                      "inputSchema": {"type": "object"}}),
+        );
+    }
     if late {
         v.push(json!({"name": "late", "description": "Appears after bump",
                       "inputSchema": {"type": "object"}}));
@@ -55,6 +61,20 @@ fn send(v: &Value) {
     let _ = out.flush();
 }
 
+/// With `FAKE_RECORD=<file>`: append one line to that file.
+fn record(line: &str) {
+    let Some(path) = std::env::var_os("FAKE_RECORD") else {
+        return;
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path);
+    if let Ok(mut file) = file {
+        let _ = file.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
 fn main() {
     let mut calls = 0u64;
     let mut late = false;
@@ -62,9 +82,11 @@ fn main() {
     if let Ok(v) = std::env::var("FAKE_ECHO_ENV") {
         eprintln!("fake-stderr: env value {v}");
     }
+    record(&json!({"pid": std::process::id()}).to_string());
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
+        record(&line);
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -182,6 +204,7 @@ fn main() {
                         reply(json!({"content": [{"type": "text", "text": "progress done"}]}));
                     }
                     "die" => std::process::exit(1),
+                    "hang" => {}
                     "touch" => {
                         let mut update = json!({"uri": args.get("uri").cloned()});
                         if let Some(meta) = args.get("meta") {
@@ -240,5 +263,10 @@ fn main() {
                 }
             }
         }
+    }
+    // The end of stdin, noted a while later: a child that is killed right away leaves no note.
+    if std::env::var_os("FAKE_RECORD").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        record(&json!({"eof": true}).to_string());
     }
 }
