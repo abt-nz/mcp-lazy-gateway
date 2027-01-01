@@ -367,9 +367,10 @@ impl Gateway {
         );
         if let Some(why) = unchecked {
             // Scrub first, then cap: a cut must not split a secret and leak its prefix.
-            let why = self
-                .sc(why)
-                .replace(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'), " ");
+            let why = self.sc(why).replace(
+                |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+                " ",
+            );
             text.push_str(&format!(
                 "; arguments NOT validated ({})",
                 cap_chars(&why, DESC_CAP)

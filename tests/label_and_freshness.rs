@@ -139,10 +139,7 @@ async fn ok_echo(h: &Harness, server: &str, args: Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_label_is_one_exact_line_for_prod_and_non_prod() {
     let fake = FakeHttp::start().await;
-    for (extra, head) in [
-        (json!({"prod": true}), "web [PROD]"),
-        (json!({}), "web"),
-    ] {
+    for (extra, head) in [(json!({"prod": true}), "web [PROD]"), (json!({}), "web")] {
         let h = one(&fake, extra);
         let r = ok_echo(&h, "web", json!({"text": "hi"})).await;
         assert_eq!(label_of(&r), expected_label(head, &r));
@@ -167,7 +164,10 @@ async fn structured_content_has_only_the_label_and_meta_keeps_everything() {
     assert_eq!(meta["prod"], true);
     assert_eq!(meta["untrustedBelow"], true);
     let note = meta["arguments"].as_str().unwrap();
-    assert!(note.contains("validated") && !note.contains("NOT"), "{note}");
+    assert!(
+        note.contains("validated") && !note.contains("NOT"),
+        "{note}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -232,11 +232,11 @@ async fn a_hostile_schema_cannot_add_label_lines() {
     let h = one(&fake, json!({}));
     let r = ok_echo(&h, "web", json!({"text": "hi"})).await;
     let label = label_of(&r);
-    let prefix = format!(
-        "{}; arguments NOT validated (",
-        expected_label("web", &r)
+    let prefix = format!("{}; arguments NOT validated (", expected_label("web", &r));
+    assert!(
+        label.starts_with(&prefix) && label.ends_with(')'),
+        "{label}"
     );
-    assert!(label.starts_with(&prefix) && label.ends_with(')'), "{label}");
     assert!(
         !label.chars().any(|c| c.is_control() || c == '\u{2028}'),
         "{label:?}"
@@ -592,11 +592,7 @@ async fn a_list_fetched_in_this_call_is_not_fetched_twice() {
         &fake,
         json!([
             echo_of("string"),
-            tool(
-                "fresh",
-                "New",
-                json!({"type": "object", "required": ["a"]})
-            )
+            tool("fresh", "New", json!({"type": "object", "required": ["a"]}))
         ]),
     );
     let r = h.call("web", "fresh", json!({})).await;

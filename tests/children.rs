@@ -736,7 +736,7 @@ async fn hot_reload_policy_only_keeps_the_connection_and_url_change_makes_a_new_
     h.rewrite_config(&config_of(json!({"web": http_server(&url, json!({"allow": ["echo", "sleep"], "description": "Beta"}))})));
     let r = h.call("web", "sleep", json!({"ms": 10})).await;
     assert!(!is_error(&r), "{}", text_of(&r));
-    assert!(r["content"][0]["text"].as_str().unwrap().contains("Beta"));
+    assert_eq!(r["_meta"]["mcp-lazy-gateway"]["description"], "Beta");
     assert_eq!(inits(), 1, "policy-only change keeps the connection");
     assert_eq!(h.gw.slot_for_test("web").unwrap().generation(), gen1);
 
