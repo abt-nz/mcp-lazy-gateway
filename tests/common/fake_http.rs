@@ -4,13 +4,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Fault {
@@ -66,6 +67,17 @@ pub struct State {
     pub read_results: Mutex<HashMap<String, Value>>,
     /// `tools/list` POSTs that reached the server.
     pub lists: AtomicUsize,
+    /// `initialize` requests still to be answered with a 500.
+    pub fail_inits: AtomicUsize,
+    /// When true, `resources/subscribe` is never answered.
+    pub subscribe_hangs: AtomicBool,
+    /// The URIs of the `resources/unsubscribe` requests, in order.
+    pub unsubscribed: Mutex<Vec<String>>,
+    /// `resources/unsubscribe` is answered only after this many milliseconds.
+    pub unsubscribe_delay_ms: AtomicUsize,
+    /// `subscribe <uri>`, `unsubscribe <uri>` and `unsubscribed <uri>` (its answer is about
+    /// to go out), in the order they happened.
+    pub wire: Mutex<Vec<String>>,
     /// `resources/subscribe` POSTs that reached the server.
     pub subscribes: AtomicUsize,
     /// When true, `tools/list` also lists a tool named `resources/read`.
@@ -82,7 +94,71 @@ pub struct State {
     pub call_rpc_error: AtomicBool,
     /// Replaces the whole `tools/call` result when set.
     pub call_result: Mutex<Option<Value>>,
+    /// When true, `initialize` advertises `resources.subscribe`, and `resources/subscribe`
+    /// and `resources/unsubscribe` are answered.
+    pub subscribe_cap: AtomicBool,
+    /// When true, a GET of the MCP endpoint opens the SSE notification stream (else 405).
+    pub sse: AtomicBool,
+    /// When not 0, a GET of the MCP endpoint answers this status (401 and 403 carry
+    /// `www_authenticate`).
+    pub get_status: AtomicU16,
+    /// When true, `initialize` gives no `Mcp-Session-Id`.
+    pub no_session: AtomicBool,
+    /// When true, the events of the notification stream carry ids.
+    pub event_ids: AtomicBool,
+    /// GETs of the MCP endpoint, refused ones too.
+    pub gets: AtomicUsize,
+    /// `Last-Event-ID` of each of those, in order.
+    pub last_event_ids: Mutex<Vec<Option<String>>>,
+    /// The URIs of the accepted `resources/subscribe` requests, in order.
+    pub subscribed: Mutex<Vec<String>>,
+    /// The session id of each of those.
+    pub subscribe_sessions: Mutex<Vec<String>>,
+    /// When true, `resources/subscribe` answers a JSON-RPC error that quotes the URI.
+    pub subscribe_fails: AtomicBool,
+    /// `_meta` of an update of the subscribed URI that is sent BEFORE the subscribe answer.
+    pub push_on_subscribe: Mutex<Option<Value>>,
+    /// The open notification streams.
+    pub streams: Mutex<Vec<mpsc::UnboundedSender<String>>>,
+    /// Sessions numbered below this are gone: 404.
+    expired_below: AtomicUsize,
+    next_event: AtomicUsize,
     next_session: AtomicUsize,
+}
+
+impl State {
+    /// `id: ..` line of the next event, or nothing.
+    fn event_id(&self) -> String {
+        if !self.event_ids.load(Ordering::SeqCst) {
+            return String::new();
+        }
+        format!(
+            "id: ev-{}\n",
+            self.next_event.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
+    /// Send `notifications/resources/updated` on every open stream; how many took it.
+    fn push_update(&self, uri: &str, meta: Option<Value>) -> usize {
+        let mut params = json!({"uri": uri});
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
+        let message = json!({"jsonrpc": "2.0",
+            "method": "notifications/resources/updated", "params": params});
+        let event = format!("{}data: {message}\n\n", self.event_id());
+        let mut streams = self.streams.lock().unwrap();
+        streams.retain(|s| s.send(event.clone()).is_ok());
+        streams.len()
+    }
+
+    fn is_expired(&self, headers: &HashMap<String, String>) -> bool {
+        headers
+            .get("mcp-session-id")
+            .and_then(|s| s.strip_prefix("sess-"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|n| n < self.expired_below.load(Ordering::SeqCst))
+    }
 }
 
 pub struct FakeHttp {
@@ -176,6 +252,41 @@ impl FakeHttp {
 
     pub fn lists(&self) -> usize {
         self.state.lists.load(Ordering::SeqCst)
+    }
+
+    /// Send an update of `uri` on the open notification streams; how many there were.
+    pub fn push_update(&self, uri: &str, meta: Option<Value>) -> usize {
+        self.state.push_update(uri, meta)
+    }
+
+    /// End every open notification stream as a server does: a clean end of the body.
+    pub fn end_streams(&self) {
+        self.state.streams.lock().unwrap().clear();
+    }
+
+    /// Forget every session issued so far: POST and GET with such an id get 404.
+    pub fn expire_session(&self) {
+        let next = self.state.next_session.load(Ordering::SeqCst);
+        self.state.expired_below.store(next, Ordering::SeqCst);
+    }
+
+    /// Notification streams that are open now.
+    pub fn open_streams(&self) -> usize {
+        let mut streams = self.state.streams.lock().unwrap();
+        streams.retain(|s| !s.is_closed());
+        streams.len()
+    }
+
+    pub fn gets(&self) -> usize {
+        self.state.gets.load(Ordering::SeqCst)
+    }
+
+    pub fn subscribes(&self) -> usize {
+        self.state.subscribes.load(Ordering::SeqCst)
+    }
+
+    pub fn subscribed(&self) -> Vec<String> {
+        self.state.subscribed.lock().unwrap().clone()
     }
 
     pub fn set_read_result(&self, uri: &str, result: Value) {
@@ -333,6 +444,85 @@ fn tools(late: bool, shadow: bool) -> Value {
     v
 }
 
+/// A GET of the MCP endpoint: refused, or the notification stream until the client closes
+/// it or [`FakeHttp::end_streams`] ends it.
+async fn handle_get(state: &State, mut sock: TcpStream, req: &Req) {
+    state.gets.fetch_add(1, Ordering::SeqCst);
+    let last = req.headers.get("last-event-id").cloned();
+    state.last_event_ids.lock().unwrap().push(last);
+    let challenge: Vec<(&str, String)> = state
+        .www_authenticate
+        .lock()
+        .unwrap()
+        .clone()
+        .map(|c| vec![("WWW-Authenticate", c)])
+        .unwrap_or_default();
+    if state.is_expired(&req.headers) {
+        respond(&mut sock, 404, &[], None).await;
+        return;
+    }
+    let status = state.get_status.load(Ordering::SeqCst);
+    if status != 0 {
+        let h: &[(&str, String)] = match status {
+            401 | 403 => &challenge,
+            _ => &[],
+        };
+        respond(&mut sock, status, h, None).await;
+        return;
+    }
+    if !state.sse.load(Ordering::SeqCst) {
+        respond(&mut sock, 405, &[], None).await;
+        return;
+    }
+    let check = state.token_check.lock().unwrap().clone();
+    let token = req
+        .headers
+        .get("authorization")
+        .and_then(|a| a.strip_prefix("Bearer "));
+    let refused = match (check, token) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(f), Some(t)) => !f(t),
+    };
+    if refused {
+        respond(&mut sock, 401, &challenge, None).await;
+        return;
+    }
+    // Registered before the head is written: a client that has the answer can be pushed to.
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    state.streams.lock().unwrap().push(tx);
+    let (mut reader, mut writer) = sock.split();
+    // `retry` makes a client reconnect soon after a clean end of the stream.
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n\
+         retry: 50\n{}data: \n\n",
+        state.event_id()
+    );
+    if writer.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    let mut buf = [0u8; 64];
+    loop {
+        tokio::select! {
+            biased;
+            event = rx.recv() => match event {
+                Some(e) => {
+                    if writer.write_all(e.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            read = reader.read(&mut buf) => {
+                if matches!(read, Ok(0) | Err(_)) {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
 async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
     let Some(req) = read_request(&mut sock).await else {
         return;
@@ -350,9 +540,12 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
             return;
         }
     }
+    if req.method == "GET" {
+        handle_get(&state, sock, &req).await;
+        return;
+    }
     if req.method != "POST" {
-        let status = if req.method == "GET" { 405 } else { 200 };
-        respond(&mut sock, status, &[], None).await;
+        respond(&mut sock, 200, &[], None).await;
         return;
     }
     let auth = req.headers.get("authorization").cloned();
@@ -392,6 +585,10 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
             state.lists.fetch_add(1, Ordering::SeqCst);
         }
         _ => {}
+    }
+    if method != "initialize" && state.is_expired(&req.headers) {
+        respond(&mut sock, 404, &[], None).await;
+        return;
     }
     if let Some(exp) = expected {
         if auth.as_deref() != Some(exp.as_str()) {
@@ -444,6 +641,11 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
     let rpc = |result: Value| json!({"jsonrpc": "2.0", "id": id.clone(), "result": result});
     match method.as_str() {
         "initialize" => {
+            if state.fail_inits.load(Ordering::SeqCst) > 0 {
+                state.fail_inits.fetch_sub(1, Ordering::SeqCst);
+                respond(&mut sock, 500, &[], None).await;
+                return;
+            }
             let n = state.next_session.fetch_add(1, Ordering::SeqCst);
             let pv = params
                 .get("protocolVersion")
@@ -452,6 +654,9 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
             let mut capabilities = json!({"tools": {"listChanged": true}});
             if state.resources.load(Ordering::SeqCst) {
                 capabilities["resources"] = json!({});
+            }
+            if state.subscribe_cap.load(Ordering::SeqCst) {
+                capabilities["resources"] = json!({"subscribe": true});
             }
             let instructions = state
                 .child_instructions
@@ -465,13 +670,57 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
                 "serverInfo": {"name": "fake-http-child", "version": "0.0.1"},
                 "instructions": instructions
             }));
-            respond(
-                &mut sock,
-                200,
-                &[("Mcp-Session-Id", format!("sess-{n}"))],
-                Some(body),
-            )
-            .await;
+            let session: &[(&str, String)] = &[("Mcp-Session-Id", format!("sess-{n}"))];
+            let session: &[(&str, String)] = match state.no_session.load(Ordering::SeqCst) {
+                true => &[],
+                false => session,
+            };
+            respond(&mut sock, 200, session, Some(body)).await;
+        }
+        "resources/subscribe" if state.subscribe_cap.load(Ordering::SeqCst) => {
+            if state.subscribe_hangs.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                return;
+            }
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            if state.subscribe_fails.load(Ordering::SeqCst) {
+                let body = json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32002, "message": format!("cannot subscribe to {uri}")}});
+                respond(&mut sock, 200, &[], Some(body)).await;
+                return;
+            }
+            let session = req.headers.get("mcp-session-id").cloned();
+            state
+                .subscribe_sessions
+                .lock()
+                .unwrap()
+                .push(session.unwrap_or_default());
+            state.subscribed.lock().unwrap().push(uri.to_string());
+            state.wire.lock().unwrap().push(format!("subscribe {uri}"));
+            let first = state.push_on_subscribe.lock().unwrap().clone();
+            if let Some(meta) = first {
+                state.push_update(uri, Some(meta));
+                // The client has the update well before the answer.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            respond(&mut sock, 200, &[], Some(rpc(json!({})))).await;
+        }
+        "resources/unsubscribe" if state.subscribe_cap.load(Ordering::SeqCst) => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            state
+                .wire
+                .lock()
+                .unwrap()
+                .push(format!("unsubscribe {uri}"));
+            state.unsubscribed.lock().unwrap().push(uri.to_string());
+            let delay = state.unsubscribe_delay_ms.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            state
+                .wire
+                .lock()
+                .unwrap()
+                .push(format!("unsubscribed {uri}"));
+            respond(&mut sock, 200, &[], Some(rpc(json!({})))).await;
         }
         "tools/list" if !state.no_tools.load(Ordering::SeqCst) => {
             let delay = state.list_delay_ms.load(Ordering::SeqCst);

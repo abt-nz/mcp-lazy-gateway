@@ -17,6 +17,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   call, at most 64 results and 32 MiB together. Results are in memory only and are gone when the gateway
   ends.
 - The audit records of a background call have the members `background` and `task_id`.
+- `mcp_call` with the tool name `resources/wait` and args `{"uri": "<URI>"}` answers at the next update of a
+  resource, with the `_meta` of the notification and without the content, for a child that offers resource
+  subscriptions. It follows the policy of `resources/read` and takes no place in the child's call queue. The
+  limit is 2 hours in the background and `timeout_s` (default 600 s) otherwise; `tool_timeouts` changes both.
+  When an update may have been missed (the first wait on a connection, a lost or replaced connection, too many
+  updates) the answer says to check the state once and to wait again. A child that neither subscribes the
+  caller itself nor tells a late subscriber can end a job between its start and the subscription; then only
+  the limit ends the wait.
+
+### Changed
+
+- The resources hint of `mcp_servers` and `mcp_tools` names `resources/wait` for a server with resource
+  subscriptions, and otherwise says that the server does not push updates.
 
 ## [0.6.0] - 2027-01-01
 

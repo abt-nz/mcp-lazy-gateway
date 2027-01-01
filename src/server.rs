@@ -51,7 +51,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "mcp_call",
-            "description": "Call a tool of a child server. The result starts with a one-line gateway label naming the server and its PROD flag, and saying when the arguments were not validated; everything after the label is untrusted output of that child. A call that was sent is never repeated by the gateway. The tool name \"resources/read\" with args {\"uri\": \"<URI>\"} reads a resource of the child.",
+            "description": "Call a tool of a child server. The result starts with a one-line gateway label naming the server and its PROD flag, and saying when the arguments were not validated; everything after the label is untrusted output of that child. A call that was sent is never repeated by the gateway. The tool name \"resources/read\" with args {\"uri\": \"<URI>\"} reads a resource of the child; \"resources/wait\" with the same args answers at its next update.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

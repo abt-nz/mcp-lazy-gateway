@@ -24,13 +24,15 @@ use rmcp::model::{
     CallToolRequestParams, CancelledNotificationParam, ClientCapabilities, ClientConfig,
     ClientRequest, CreateMessageRequestParams, CreateMessageResult, ElicitRequestParams,
     ElicitResult, ErrorCode, Implementation, ListRootsResult, ListToolsRequest,
-    LoggingMessageNotificationParam, ProgressNotificationParam, ReadResourceRequestParams, Request,
-    ServerResult,
+    LoggingMessageNotificationParam, NotificationMetaObject, ProgressNotificationParam,
+    ReadResourceRequestParams, Request, ResourceUpdatedNotificationParam, ServerResult,
+    SubscribeRequestParams, UnsubscribeRequestParams,
 };
 use rmcp::service::{
     NotificationContext, Peer, PeerRequestOptions, RequestContext, RoleClient, RunningService,
     ServiceError,
 };
+use rmcp::transport::common::client_side_sse::ExponentialBackoff;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientHandler, ErrorData as McpError, ServiceExt};
@@ -50,6 +52,14 @@ use crate::oauth::urls;
 use crate::oauth::{AuthFailure, LoginReason, OAuthEnv, OAuthServer};
 use crate::resources::RESOURCES_READ;
 use crate::scrub::Scrubber;
+use crate::updates::{LossReason, Updates};
+use crate::watch_client::WatchClient;
+
+/// Longest delay between two attempts to reopen a notification stream; rmcp's default
+/// backoff doubles without a cap.
+pub const SSE_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
+const SUBSCRIBE: &str = "resources/subscribe";
+const UNSUBSCRIBE: &str = "resources/unsubscribe";
 
 /// Tunables shared by all children of a gateway.
 #[derive(Debug, Clone)]
@@ -246,6 +256,9 @@ pub struct ChildHandler {
     log: Arc<ProfileLog>,
     tools_gen: Arc<AtomicU64>,
     progress: Arc<ProgressMap>,
+    updates: Arc<Updates>,
+    /// The number of this connection in `updates`.
+    conn: u64,
 }
 
 fn not_found(method: &str) -> McpError {
@@ -339,6 +352,20 @@ impl ClientHandler for ChildHandler {
         );
     }
 
+    async fn on_resource_updated(
+        &self,
+        params: ResourceUpdatedNotificationParam,
+        context: NotificationContext<RoleClient>,
+    ) {
+        // rmcp 3.12.1 takes the wire `_meta` out of the params, and moves the extensions out of
+        // the notification before it fills `context.meta` from them: it stays in the extensions.
+        let carried = context.extensions.get::<NotificationMetaObject>();
+        let meta = serde_json::to_value(carried.unwrap_or(&context.meta))
+            .ok()
+            .filter(|m| m.as_object().is_some_and(|o| !o.is_empty()));
+        self.updates.update(self.conn, &params.uri, meta);
+    }
+
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         self.tools_gen.fetch_add(1, Ordering::SeqCst);
     }
@@ -414,7 +441,16 @@ pub enum ChildRequest {
         args: Option<Map<String, Value>>,
     },
     /// `resources/read`; the URI goes out verbatim.
-    ReadResource { uri: String },
+    ReadResource {
+        uri: String,
+    },
+    /// `resources/subscribe`, for `resources/wait`.
+    Subscribe {
+        uri: String,
+    },
+    Unsubscribe {
+        uri: String,
+    },
 }
 
 impl ChildRequest {
@@ -422,6 +458,8 @@ impl ChildRequest {
         match self {
             Self::Tool { .. } => "tools/call",
             Self::ReadResource { .. } => RESOURCES_READ,
+            Self::Subscribe { .. } => SUBSCRIBE,
+            Self::Unsubscribe { .. } => UNSUBSCRIBE,
         }
     }
 
@@ -437,6 +475,14 @@ impl ChildRequest {
             Self::ReadResource { uri } => {
                 let params = ReadResourceRequestParams::new(uri);
                 ClientRequest::ReadResourceRequest(Request::new(params))
+            }
+            Self::Subscribe { uri } => {
+                let params = SubscribeRequestParams::new(uri);
+                ClientRequest::SubscribeRequest(Request::new(params))
+            }
+            Self::Unsubscribe { uri } => {
+                let params = UnsubscribeRequestParams::new(uri);
+                ClientRequest::UnsubscribeRequest(Request::new(params))
             }
         }
     }
@@ -462,6 +508,10 @@ pub struct ChildSlot {
     instructions: Mutex<Option<String>>,
     /// The child advertised resources at the last connect.
     resources: AtomicBool,
+    /// The child advertised resource subscriptions at the last connect.
+    subscribe_cap: AtomicBool,
+    /// What `resources/wait` knows about this child.
+    pub updates: Arc<Updates>,
     resolver: HeaderResolver,
     progress: Arc<ProgressMap>,
     retired: AtomicBool,
@@ -474,8 +524,8 @@ pub struct ChildSlot {
     last_used: Mutex<Instant>,
     /// The OAuth state of an `"auth": "oauth"` server (None for other servers).
     oauth: Option<Arc<OAuthServer>>,
-    /// The `conn_epoch` of a connection a call on which was answered 401 (0: none). The next
-    /// connect replaces that connection.
+    /// The `conn_epoch` of a connection to be replaced by the next connect (0: none): a call
+    /// on it was answered 401, or [`ChildSlot::mark_stale`] found its stream down.
     auth_stale: AtomicU64,
     /// Serializes starting a login, so concurrent calls share one pending login.
     login_mx: tokio::sync::Mutex<()>,
@@ -532,6 +582,8 @@ impl ChildSlot {
             last_error: Mutex::new(None),
             instructions: Mutex::new(None),
             resources: AtomicBool::new(false),
+            subscribe_cap: AtomicBool::new(false),
+            updates: Arc::new(Updates::new()),
             resolver,
             progress: Arc::new(Mutex::new(ProgressRouter::default())),
             retired: AtomicBool::new(false),
@@ -557,6 +609,8 @@ impl ChildSlot {
     /// Mark as retired: no new calls are routed here; the connection closes once drained.
     pub fn retire(self: &Arc<Self>) {
         self.retired.store(true, Ordering::SeqCst);
+        // Even while other calls keep the connection open: nobody waits on a retired slot.
+        self.updates.lost(LossReason::ConnectionLost);
         if self.inflight.load(Ordering::SeqCst) == 0 {
             self.spawn_close();
         }
@@ -571,7 +625,11 @@ impl ChildSlot {
 
     /// Close the connection (if any) and forget the tool cache.
     pub async fn close(&self) {
-        let conn = self.conn.lock().await.take();
+        let conn = {
+            let mut guard = self.conn.lock().await;
+            self.updates.lost(LossReason::ConnectionLost);
+            guard.take()
+        };
         self.forget_tools();
         if let Some(mut c) = conn {
             let _ = c.service.close_with_timeout(Duration::from_secs(3)).await;
@@ -606,6 +664,7 @@ impl ChildSlot {
             return false;
         };
         self.forget_tools();
+        self.updates.lost(LossReason::ConnectionLost);
         drop(guard);
         let _ = conn
             .service
@@ -650,6 +709,18 @@ impl ChildSlot {
         self.resources.load(Ordering::SeqCst)
     }
 
+    /// Whether the child advertised resource subscriptions at the last connect.
+    pub fn can_subscribe(&self) -> bool {
+        self.subscribe_cap.load(Ordering::SeqCst)
+    }
+
+    /// Have the next connect replace the current connection, unless other calls still run
+    /// on it: a call on it was answered 401, or its notification stream is down.
+    pub fn mark_stale(&self) {
+        let epoch = self.conn_epoch.load(Ordering::SeqCst);
+        self.auth_stale.store(epoch, Ordering::SeqCst);
+    }
+
     /// The cached tool list, unless it is absent or invalidated.
     pub fn cached_tools(&self) -> Option<Arc<Vec<Value>>> {
         let cache = self.tools.lock().unwrap_or_else(|e| e.into_inner());
@@ -688,8 +759,9 @@ impl ChildSlot {
         // never touches the breaker.
         self.oauth_pre(login).await?;
         let mut guard = self.conn.lock().await;
-        // A call on this connection was answered 401. Replace the connection, unless other
-        // calls still run on it (dropping it would abort them); a later call retries.
+        // This connection is marked stale (a 401, or a dead notification stream). Replace
+        // it, unless other calls still run on it (dropping it would abort them); a later
+        // call retries.
         let epoch = self.auth_stale.load(Ordering::SeqCst);
         let stale = epoch != 0
             && epoch == self.conn_epoch.load(Ordering::SeqCst)
@@ -705,6 +777,7 @@ impl ChildSlot {
         // A dead connection is dropped and its cache is stale.
         if let Some(old) = guard.take() {
             drop(old);
+            self.updates.lost(LossReason::ConnectionLost);
         }
         self.forget_tools();
 
@@ -732,6 +805,11 @@ impl ChildSlot {
                     .as_ref()
                     .is_some_and(|i| i.capabilities.resources.is_some());
                 self.resources.store(resources, Ordering::SeqCst);
+                let subscribe = info.as_ref().is_some_and(|i| {
+                    let resources = i.capabilities.resources.as_ref();
+                    resources.and_then(|r| r.subscribe) == Some(true)
+                });
+                self.subscribe_cap.store(subscribe, Ordering::SeqCst);
                 *self.instructions.lock().unwrap_or_else(|e| e.into_inner()) =
                     info.and_then(|i| i.instructions.clone());
                 let peer = conn.peer.clone();
@@ -1016,12 +1094,14 @@ impl ChildSlot {
         }
     }
 
-    fn handler(&self) -> ChildHandler {
+    fn handler(&self, conn: u64) -> ChildHandler {
         ChildHandler {
             name: self.name.clone(),
             log: self.deps.log.clone(),
             tools_gen: self.tools_gen.clone(),
             progress: self.progress.clone(),
+            updates: self.updates.clone(),
+            conn,
         }
     }
 
@@ -1063,18 +1143,24 @@ impl ChildSlot {
             .map_err(|e| {
                 ConnectFailure::Gateway(GwError::gateway(format!("cannot build HTTP client: {e}")))
             })?;
-        let config = StreamableHttpClientTransportConfig::with_uri(url)
+        let mut config = StreamableHttpClientTransportConfig::with_uri(url)
             .custom_headers(map)
             .reinit_on_expired_session(true);
+        let mut backoff = ExponentialBackoff::default();
+        backoff.max_delay = Some(SSE_RECONNECT_MAX_DELAY);
+        config.retry_config = Arc::new(backoff);
+        let conn = self.updates.open(false);
         if let Some(oauth) = &self.oauth {
             // The bearer token is read from the shared cell on every request, so a refresh
             // never needs a new connection.
             let bearer = BearerClient::new(client, oauth.token_cell(), oauth.rejected_cell());
-            let transport = StreamableHttpClientTransport::with_client(bearer, config);
-            return self.serve(transport, timeout).await;
+            let watched = WatchClient::new(bearer, self.updates.clone(), conn);
+            let transport = StreamableHttpClientTransport::with_client(watched, config);
+            return self.serve(transport, conn, timeout).await;
         }
-        let transport = StreamableHttpClientTransport::with_client(client, config);
-        self.serve(transport, timeout).await
+        let watched = WatchClient::new(client, self.updates.clone(), conn);
+        let transport = StreamableHttpClientTransport::with_client(watched, config);
+        self.serve(transport, conn, timeout).await
     }
 
     async fn connect_stdio(&self, timeout: Duration) -> Result<Conn, ConnectFailure> {
@@ -1097,15 +1183,21 @@ impl ChildSlot {
         if let Some(stderr) = stderr {
             spawn_stderr_pump(stderr, self.name.clone(), self.deps.log.clone());
         }
-        self.serve(transport, timeout).await
+        let conn = self.updates.open(true);
+        self.serve(transport, conn, timeout).await
     }
 
-    async fn serve<T, E, A>(&self, transport: T, timeout: Duration) -> Result<Conn, ConnectFailure>
+    async fn serve<T, E, A>(
+        &self,
+        transport: T,
+        conn: u64,
+        timeout: Duration,
+    ) -> Result<Conn, ConnectFailure>
     where
         T: rmcp::transport::IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let fut = self.handler().serve(transport);
+        let fut = self.handler(conn).serve(transport);
         match tokio::time::timeout(timeout, fut).await {
             Err(_) => Err(ConnectFailure::Other(format!(
                 "initialize timed out after {}s",
@@ -1282,7 +1374,7 @@ impl ChildSlot {
     }
 
     /// The peer of the current connection if it is usable; never connects.
-    async fn live_peer(&self) -> Option<Peer<RoleClient>> {
+    pub(crate) async fn live_peer(&self) -> Option<Peer<RoleClient>> {
         let guard = self.conn.lock().await;
         let c = guard.as_ref()?;
         (!c.peer.is_transport_closed() && !self.stdio_dead.load(Ordering::SeqCst))
@@ -1313,10 +1405,10 @@ impl ChildSlot {
         )
     }
 
-    // ----- tools/call, resources/read ------------------------------------------------
+    // ----- tools/call, resources/read, resources/subscribe ---------------------------
 
-    /// Hand one request (`tools/call` or `resources/read`) to the transport and wait for the
-    /// outcome. The gateway never sends it twice. On timeout, upstream cancel or shutdown a
+    /// Hand one [`ChildRequest`] to the transport and wait for the outcome. The gateway
+    /// never sends it twice. On timeout, upstream cancel or shutdown a
     /// `notifications/cancelled` goes to the child.
     pub async fn send_call(
         &self,
@@ -1331,6 +1423,10 @@ impl ChildSlot {
         // The token this call goes out with; a 401 for it asks for a refresh of that token.
         let token_used = self.oauth.as_ref().and_then(|o| o.current_token());
         let method = req.method();
+        let is_call = matches!(
+            req,
+            ChildRequest::Tool { .. } | ChildRequest::ReadResource { .. }
+        );
         let req = req.into_client_request();
         // rmcp attaches its own progressToken to every request it sends.
         let handle = match peer
@@ -1388,6 +1484,15 @@ impl ChildSlot {
             // Only the connection this call ran on may be marked dead; a late error from
             // a replaced connection must not kill the healthy new one.
             self.stdio_dead.store(true, Ordering::SeqCst);
+        }
+        if is_call
+            && matches!(
+                outcome,
+                SendOutcome::Done(_) | SendOutcome::ChildRpcError(_)
+            )
+            && self.conn_epoch.load(Ordering::SeqCst) == epoch
+        {
+            self.updates.call_finished();
         }
         match outcome {
             SendOutcome::AuthRejected {
@@ -1448,6 +1553,8 @@ impl ChildSlot {
 
 fn classify(r: Result<ServerResult, ServiceError>, method: &str, oauth: bool) -> SendOutcome {
     match r {
+        // An empty result; `ServerResult` is untagged, so it need not parse as one.
+        Ok(_) if method == SUBSCRIBE || method == UNSUBSCRIBE => SendOutcome::Done(json!({})),
         // The guards: a result of the other request's type stays an error.
         Ok(ServerResult::CallToolResult(res)) if method != RESOURCES_READ => {
             SendOutcome::Done(serde_json::to_value(&res).unwrap_or(Value::Null))

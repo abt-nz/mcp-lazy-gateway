@@ -146,13 +146,12 @@ fn last_outcome(h: &Harness) -> Outcome {
     outcomes(h).pop().expect("a finished call")
 }
 
-/// The hint of the gateway for a server that has resources.
+/// The hint of the gateway for a server that has resources and pushes no updates.
 fn hint(server: &str) -> String {
     format!(
         "This server has resources. Read one with mcp_call(server=\"{server}\", \
          tool=\"resources/read\", args={{\"uri\": \"<URI exactly as the server gives it>\"}}). \
-         Resource updates are not pushed through the gateway: use the server's own waiting or \
-         polling tools."
+         This server does not push resource updates: use its own waiting or polling tools."
     )
 }
 
