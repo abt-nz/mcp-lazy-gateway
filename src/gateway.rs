@@ -780,6 +780,7 @@ impl Gateway {
             }
         };
         let suffix = self.background_suffix(&reserved.id, &a.tool);
+        reserved.set_suffix(&suffix);
         let lost = "the gateway could not keep the reply of this call (too large, or an internal \
                     error); it may have executed; do not blindly retry";
         let mut fallback = self.error_reply(&a.server, Some(cfg), "gateway", lost);
@@ -815,7 +816,7 @@ impl Gateway {
     }
 
     /// What the label of a background result adds: the tool name scrubbed, on one line.
-    pub(crate) fn background_suffix(&self, id: &str, tool: &str) -> String {
+    fn background_suffix(&self, id: &str, tool: &str) -> String {
         task_suffix(id, &label_reason(&self.deps.scrubber, tool))
     }
 

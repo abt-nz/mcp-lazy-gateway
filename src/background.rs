@@ -53,6 +53,8 @@ pub struct View {
     pub updated_at: String,
     /// Counted from the creation: the call's own limit plus the retention.
     pub ttl_ms: u64,
+    /// What the label of the result adds; made once, when the call is accepted.
+    pub suffix: String,
     pub state: State,
 }
 
@@ -143,6 +145,7 @@ impl Store {
             ttl_ms: limit_s
                 .saturating_add(KEEP_FINISHED.as_secs())
                 .saturating_mul(1000),
+            suffix: String::new(),
             state: State::Working,
         };
         let (cancel, rx) = watch::channel(false);
@@ -289,6 +292,15 @@ impl Reserved {
             .lock()
             .get(&self.id)
             .map_or_else(|| self.view.clone(), |e| e.view.clone())
+    }
+
+    /// Keep the label suffix of this call: made again later, it could differ, as a secret
+    /// registered in between is scrubbed from the tool name.
+    pub fn set_suffix(&mut self, suffix: &str) {
+        self.view.suffix = suffix.to_string();
+        if let Some(entry) = self.store.lock().get_mut(&self.id) {
+            entry.view.suffix = suffix.to_string();
+        }
     }
 
     /// The call passed the pre-check. `fallback` is the reply stored when the real one

@@ -107,6 +107,7 @@ async fn the_view_is_working_at_once_while_the_child_works() {
     assert_eq!((view.server.as_str(), view.tool.as_str()), ("web", "sleep"));
     assert!(view.id.starts_with("bg-"), "{}", view.id);
     assert_eq!(view.ttl_ms, (600 + 3600) * 1000);
+    assert!(view.suffix.contains(&view.id), "{view:?}");
 
     received(&fake, 1).await;
     let now = h.gw.background(&view.id).unwrap();

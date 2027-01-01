@@ -228,17 +228,26 @@ fn wire_task(v: &View) -> Task {
     }
 }
 
-/// The stored reply of a background call as the result of its task.
-fn task_result(gw: &Gateway, v: &View, reply: &Value) -> Result<JsonObject, McpError> {
-    let response = to_result_or_error(gw, reply.clone(), Some(&v.server))?;
-    let CallToolResponse::Complete(result) = response else {
+/// The answer of [`to_result_or_error`] as JSON, with `suffix` on its label. Tagged after
+/// the conversion, so that its fallback carries the suffix too.
+fn tagged_result(
+    gw: &Gateway,
+    reply: Value,
+    server: Option<&str>,
+    suffix: &str,
+) -> Result<Value, McpError> {
+    let CallToolResponse::Complete(result) = to_result_or_error(gw, reply, server)? else {
         return Err(McpError::internal_error("not a tool result", None));
     };
     let mut value = serde_json::to_value(&result)
-        .map_err(|e| McpError::internal_error(format!("cannot build task result: {e}"), None))?;
-    // Changes nothing unless the conversion fallback replaced the reply.
-    tag_first_line(&mut value, &gw.background_suffix(&v.id, &v.tool));
-    match value {
+        .map_err(|e| McpError::internal_error(format!("cannot build tool result: {e}"), None))?;
+    tag_first_line(&mut value, suffix);
+    Ok(value)
+}
+
+/// The stored reply of a background call as the result of its task.
+fn task_result(gw: &Gateway, v: &View, reply: &Value) -> Result<JsonObject, McpError> {
+    match tagged_result(gw, reply.clone(), Some(&v.server), &v.suffix)? {
         Value::Object(m) => Ok(m),
         _ => Err(McpError::internal_error("not a JSON object", None)),
     }
@@ -307,9 +316,12 @@ impl ServerHandler for GatewayServer {
                         let ct = context.ct.clone();
                         let cancel: CancelFuture = Box::pin(async move { ct.cancelled().await });
                         let progress = self.progress_forwarder(&context);
-                        let mut reply = self.gw.call(a, cancel, progress).await;
+                        let reply = self.gw.call(a, cancel, progress).await;
                         if background {
-                            tag_first_line(&mut reply, FOREGROUND_SUFFIX);
+                            let server = args.get("server").and_then(Value::as_str);
+                            let reply =
+                                tagged_result(&self.gw, reply, server, FOREGROUND_SUFFIX)?;
+                            return to_result(reply);
                         }
                         reply
                     }
@@ -399,7 +411,14 @@ impl GatewayServer {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
+    use crate::audit::NoopAudit;
+    use crate::child::Knobs;
+    use crate::config::Reloader;
+    use crate::log::ProfileLog;
+    use crate::scrub::Scrubber;
 
     #[test]
     fn four_static_tools() {
@@ -421,6 +440,54 @@ mod tests {
         let call = tools.iter().find(|t| t.name == "mcp_call").unwrap();
         let text = call.description.as_deref().unwrap();
         assert!(text.contains("\"resources/read\""), "{text}");
+    }
+
+    // Edge case 13: no child can send such a reply through rmcp, so it is fed in directly.
+    #[tokio::test]
+    async fn a_reply_that_cannot_be_converted_keeps_the_label_suffix() {
+        let dir = std::env::temp_dir().join(format!("mlg-server-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("servers.json");
+        std::fs::write(&cfg, r#"{"servers":{}}"#).unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let scrubber = Arc::new(Scrubber::new());
+        let log = ProfileLog::open(&dir.join("state"), None, scrubber.clone()).unwrap();
+        let gw = Gateway::new(
+            Reloader::new(cfg, None).unwrap(),
+            Arc::new(log),
+            scrubber,
+            Knobs::default(),
+            Arc::new(NoopAudit),
+        );
+        let reply = json!({"content": "not an array"});
+
+        // The suffix of the start, not one made again from the tool name.
+        let suffix = "; background task bg-0123456789ab, tool \"as at the start\"";
+        let view = View {
+            id: "bg-0123456789ab".to_string(),
+            server: "s".to_string(),
+            tool: "open".to_string(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            ttl_ms: 0,
+            suffix: suffix.to_string(),
+            state: State::Working,
+        };
+        let task = Value::Object(task_result(&gw, &view, &reply).unwrap());
+        let foreground = tagged_result(&gw, reply, Some("s"), FOREGROUND_SUFFIX).unwrap();
+
+        for (result, suffix) in [(task, suffix), (foreground, FOREGROUND_SUFFIX)] {
+            assert_eq!(result["isError"], json!(true), "{result}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            let first = text.lines().next().unwrap();
+            assert!(
+                first.starts_with("[mcp-lazy-gateway] gateway error | server: s"),
+                "{text}"
+            );
+            assert!(first.ends_with(suffix), "{text}");
+            assert_eq!(text.matches(suffix).count(), 1, "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
