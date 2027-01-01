@@ -12,7 +12,7 @@ Why: registering ten MCP servers directly puts hundreds of tool schemas into eve
 or not they are used. With the gateway the context footprint is constant (four short tool definitions), the
 model asks for tool lists and schemas when it needs them, and you decide per tool what it may run.
 
-Status: version 0.5. Linux and macOS only (Windows is not supported). MIT licensed.
+Status: version 0.6. Linux and macOS only (Windows is not supported). MIT licensed.
 
 **Documentation: <https://abt.nz/mcp-lazy-gateway/en/docs/>** (the full reference; this README is the short
 version). Project page: <https://abt.nz/mcp-lazy-gateway/en/>.
