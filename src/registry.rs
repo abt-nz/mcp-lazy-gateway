@@ -130,13 +130,15 @@ impl Registry {
         }
     }
 
-    /// Close every connection (shutdown).
+    /// Close every connection (shutdown), all at once: a child that is slow to close, or a
+    /// connect in flight, does not delay the close of the others.
     pub async fn close_all(&self) {
         let slots: Vec<Arc<ChildSlot>> = self.lock().slots.drain().map(|(_, s)| s).collect();
+        let mut closing = tokio::task::JoinSet::new();
         for s in slots {
-            s.retire();
-            s.close().await;
+            closing.spawn(async move { s.retire_and_close().await });
         }
+        while closing.join_next().await.is_some() {}
     }
 }
 

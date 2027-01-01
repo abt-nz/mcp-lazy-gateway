@@ -349,6 +349,30 @@ async fn mid_call_rejection(rig: &Rig) {
 }
 
 #[tokio::test]
+async fn a_shutdown_does_not_wait_for_the_refresh_after_a_mid_call_401() {
+    let rig = Rig::new().await;
+    rig.seed_client();
+    let (a, _) = rig.seed_live(3600);
+    assert!(!is_error(&rig.echo().await));
+    rig.fake.revoke(&a);
+    rig.fake.token_delay_ms.store(20_000, Ordering::SeqCst);
+    let stop = async {
+        wait_until("the refresh starts", || {
+            rig.fake.grant_count("refresh_token") == 1
+        })
+        .await;
+        rig.h.gw.shutdown();
+    };
+    let both = async { tokio::join!(rig.echo(), stop) };
+    let (r, ()) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the call waited for the refresh");
+    assert!(is_error(&r), "{r}");
+    assert_eq!(class_of(&r), "auth");
+    assert_eq!(auth_rejected_calls(&rig.h.audit), 1);
+}
+
+#[tokio::test]
 async fn t_g5_a_mid_call_401_is_never_replayed() {
     let rig = Rig::new().await;
     rig.web.set_www_authenticate(Some("Bearer realm=\"mcp\""));

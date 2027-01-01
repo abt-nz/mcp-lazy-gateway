@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use mcp_lazy_gateway::scrub::Scrubber;
 use mcp_lazy_gateway::server::GatewayServer;
 use rmcp::{transport::stdio, ServiceExt};
 use serde_json::json;
+use tokio::signal::unix::{signal, SignalKind};
 
 #[derive(Parser, Debug)]
 #[command(name = "mcp-lazy-gateway", version, about)]
@@ -340,8 +342,16 @@ fn default_config_path() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(".config/mcp-lazy-gateway/servers.json"))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let runtime = tokio::runtime::Runtime::new().expect("cannot start the tokio runtime");
+    let code = runtime.block_on(dispatch());
+    // Not a plain drop: after a signal the read of stdin still blocks a thread, and a drop
+    // would wait for it. The tasks are dropped here too, which kills any child left.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_WAIT);
+    code
+}
+
+async fn dispatch() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::ImportClaude {
@@ -492,6 +502,26 @@ async fn main() -> ExitCode {
     }
 }
 
+/// How long the closing of the children may take after a signal.
+const SIGNAL_CLOSE_LIMIT: Duration = Duration::from_secs(4);
+/// How long the end of the process waits for the threads of the runtime.
+const RUNTIME_SHUTDOWN_WAIT: Duration = Duration::from_millis(250);
+
+/// Resolves at the first SIGINT, SIGTERM or SIGHUP. The call installs the handlers and they
+/// are never removed, so a later signal does not kill the process.
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = int.recv() => {}
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+    })
+}
+
 async fn run(cli: Cli) -> Result<(), String> {
     let hint_flags = authcli::hint_flags(cli.config.as_deref(), cli.state_dir.as_deref());
     let path = match cli.config {
@@ -538,6 +568,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             )
         })?,
     );
+    // From here on these signals start the orderly shutdown below.
+    let signalled = stop_signal().map_err(|e| format!("cannot handle signals: {e}"))?;
     eprintln!(
         "mcp-lazy-gateway: config ok, profile {} (selected by {}{}), {} server(s) visible; audit file {}",
         snap.profile.as_deref().unwrap_or("(none)"),
@@ -585,21 +617,43 @@ async fn run(cli: Cli) -> Result<(), String> {
         })
     };
 
-    let running = GatewayServer::new(gateway.clone())
-        .serve(stdio())
-        .await
-        .map_err(|e| format!("MCP initialization failed: {e:?}"))?;
-    let result = running
-        .waiting()
-        .await
-        .map_err(|e| format!("MCP server error: {e:?}"));
+    // Pinned, not moved into the select: a dropped server cancels the requests in flight,
+    // and their calls would end `cancelled` instead of `aborted`.
+    let serving = async {
+        let running = GatewayServer::new(gateway.clone())
+            .serve(stdio())
+            .await
+            .map_err(|e| format!("MCP initialization failed: {e:?}"))?;
+        running
+            .waiting()
+            .await
+            .map_err(|e| format!("MCP server error: {e:?}"))?;
+        Ok::<(), String>(())
+    };
+    tokio::pin!(serving, signalled);
+    let (result, by_signal) = tokio::select! {
+        r = &mut serving => (r, false),
+        _ = &mut signalled => (Ok(()), true),
+    };
 
-    // stdin closed or the server stopped: cancel in-flight calls, give them a moment to
-    // send notifications/cancelled and write their `aborted` audit records, then close
-    // the children (stdio children are killed on drop as well).
+    // stdin closed, the server stopped or a signal: cancel in-flight calls, give them a
+    // moment to send notifications/cancelled and write their `aborted` audit records, then
+    // close the children (stdio children are killed on drop as well). On a signal the
+    // server is not waited for: its own drain would delay the cancel.
     gateway.shutdown();
     gateway.drain(Duration::from_secs(3)).await;
     sweeper.abort();
-    gateway.close_all().await;
-    result.map(|_| ())
+    // A child that does not exit must not hold up the process after a signal, also one that
+    // arrives once the shutdown has begun. Without a signal the close is not limited.
+    let close = gateway.close_all();
+    tokio::pin!(close);
+    let closed = !by_signal
+        && tokio::select! {
+            _ = &mut close => true,
+            _ = &mut signalled => false,
+        };
+    if !closed {
+        let _ = tokio::time::timeout(SIGNAL_CLOSE_LIMIT, close).await;
+    }
+    result
 }

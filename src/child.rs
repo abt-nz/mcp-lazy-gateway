@@ -616,6 +616,13 @@ impl ChildSlot {
         }
     }
 
+    /// [`Self::retire`] for a caller that waits for the close. No close is spawned: it could
+    /// take the connection first, and this one would then return before the child is closed.
+    pub async fn retire_and_close(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        self.close().await;
+    }
+
     fn spawn_close(self: &Arc<Self>) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let me = self.clone();
@@ -1500,7 +1507,7 @@ impl ChildSlot {
                 scope: false,
                 ..
             } => {
-                self.refresh_after_rejection(detail, epoch, token_used)
+                self.refresh_after_rejection(detail, epoch, token_used, shutdown)
                     .await
             }
             other => other,
@@ -1515,6 +1522,7 @@ impl ChildSlot {
         detail: String,
         epoch: u64,
         token_used: Option<String>,
+        mut shutdown: watch::Receiver<bool>,
     ) -> SendOutcome {
         if epoch != 0 && self.conn_epoch.load(Ordering::SeqCst) == epoch {
             self.auth_stale.store(epoch, Ordering::SeqCst);
@@ -1528,12 +1536,21 @@ impl ChildSlot {
                     .or(token_used)
                     .unwrap_or_default();
                 let refresh = oauth.force_refresh_detached(rejected);
-                match tokio::time::timeout(REFRESH_AFTER_REJECT, refresh).await {
-                    Ok(Ok(_)) => None,
-                    Ok(Err(f)) => Some(Box::new(f)),
-                    Err(_) => Some(Box::new(AuthFailure::Transient(
-                        "token refresh timed out".to_string(),
-                    ))),
+                // The call is rejected whatever the refresh yields, so a shutdown does not
+                // wait for it: the audit record must be written at once.
+                tokio::select! {
+                    r = tokio::time::timeout(REFRESH_AFTER_REJECT, refresh) => match r {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(f)) => Some(Box::new(f)),
+                        Err(_) => Some(Box::new(AuthFailure::Transient(
+                            "token refresh timed out".to_string(),
+                        ))),
+                    },
+                    _ = async { let _ = shutdown.wait_for(|v| *v).await; } => {
+                        Some(Box::new(AuthFailure::Transient(
+                            "the gateway is shutting down".to_string(),
+                        )))
+                    }
                 }
             }
             None => None,

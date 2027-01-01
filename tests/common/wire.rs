@@ -54,6 +54,11 @@ impl Wire {
         }
     }
 
+    /// The process id of the gateway; valid until [`Wire::wait_exit`] returns.
+    pub fn pid(&self) -> u32 {
+        self.child.id().expect("the gateway is not reaped yet")
+    }
+
     pub async fn send(&mut self, message: Value) {
         let stdin = self.stdin.as_mut().expect("stdin is open");
         let line = format!("{message}\n");
