@@ -80,6 +80,8 @@ pub struct State {
     pub list_delay_ms: AtomicUsize,
     /// When true, `tools/call` answers a JSON-RPC error.
     pub call_rpc_error: AtomicBool,
+    /// Replaces the whole `tools/call` result when set.
+    pub call_result: Mutex<Option<Value>>,
     next_session: AtomicUsize,
 }
 
@@ -549,6 +551,11 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
                 let body = json!({"jsonrpc": "2.0", "id": id,
                     "error": {"code": -32000, "message": "child broke"}});
                 respond(&mut sock, 200, &[], Some(body)).await;
+                return;
+            }
+            let custom = state.call_result.lock().unwrap().clone();
+            if let Some(result) = custom {
+                respond(&mut sock, 200, &[], Some(rpc(result))).await;
                 return;
             }
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");

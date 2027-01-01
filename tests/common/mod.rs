@@ -46,8 +46,10 @@ pub fn http(extra: &str) -> String {
 
 pub mod fake_http;
 pub mod fake_oauth;
+pub mod wire;
 
 use mcp_lazy_gateway::audit::RecordingAudit;
+use mcp_lazy_gateway::background::{State, View};
 use mcp_lazy_gateway::child::Knobs;
 use mcp_lazy_gateway::config::{LoadOptions, Reloader};
 use mcp_lazy_gateway::gateway::{CallArgs, Gateway};
@@ -92,6 +94,45 @@ impl Harness {
                 None,
             )
             .await
+    }
+
+    /// Start a background call: the task id of the View, or the refusal.
+    pub fn start(&self, server: &str, tool: &str, args: Value) -> Result<String, Value> {
+        let args = match args {
+            Value::Object(m) => Some(m),
+            _ => None,
+        };
+        self.gw
+            .call_background(CallArgs {
+                server: server.into(),
+                tool: tool.into(),
+                args,
+            })
+            .map(|v| v.id)
+    }
+
+    /// The View of a task once it is no longer working (at most 10 s).
+    pub async fn ended(&self, id: &str) -> View {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let view = self.gw.background(id).expect("a known background task");
+            if !matches!(view.state, State::Working) {
+                return view;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "task {id} is still working"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The reply of a task that completed.
+    pub async fn result(&self, id: &str) -> Value {
+        match self.ended(id).await.state {
+            State::Completed(v) => (*v).clone(),
+            other => panic!("task {id} did not complete: {other:?}"),
+        }
     }
 }
 

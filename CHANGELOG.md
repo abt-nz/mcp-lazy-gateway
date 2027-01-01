@@ -7,6 +7,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `mcp_call` takes `background=true`. For a client that declares the tasks extension
+  (`io.modelcontextprotocol/tasks`) the gateway answers at once with an MCP task, and the result is read with
+  `tasks/get`; `tasks/cancel` stops the call. The label of such a result also names the task id and the tool.
+  Other clients get an ordinary call, and the label says that it did not run in the background.
+- Limits of background calls: 16 at once, 3 on one server; a result is kept for 1 hour after the end of the
+  call, at most 64 results and 32 MiB together. Results are in memory only and are gone when the gateway
+  ends.
+- The audit records of a background call have the members `background` and `task_id`.
+
 ## [0.6.0] - 2027-01-01
 
 ### Changed

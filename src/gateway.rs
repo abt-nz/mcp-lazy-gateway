@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::audit::{AuditSink, CallRecord, Outcome, ReloadRecord};
+use crate::background::{tag_first_line, task_suffix, End, Store, View};
 use crate::child::{
     CancelFuture, ChildRequest, ChildSlot, Deps, Knobs, LoginStart, ProgressMsg, SendOutcome,
 };
@@ -67,6 +68,20 @@ pub struct Gateway {
     shutdown_tx: watch::Sender<bool>,
     /// `mcp_call`s between their `call-started` record and their `call-finished` record.
     active_calls: Arc<AtomicUsize>,
+    /// Background calls and their kept results.
+    tasks: Arc<Store>,
+}
+
+/// A call that passed every check possible without its child; `call-started` is written.
+struct Prepared {
+    snap: Arc<Snapshot>,
+    a: CallArgs,
+    arg_value: Value,
+    t0: Instant,
+    timeout_s: u64,
+    /// The argument of `resources/read`.
+    uri: Option<String>,
+    guard: FinishGuard,
 }
 
 /// Writes the `call-finished` record of a call even if its future is dropped (the
@@ -109,7 +124,7 @@ pub struct LogArgs {
     pub since: Option<String>,
 }
 
-fn nonce() -> String {
+pub(crate) fn nonce() -> String {
     let mut b = [0u8; 12];
     let ok = std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut b))
@@ -144,6 +159,7 @@ impl Gateway {
         knobs: Knobs,
         audit: Arc<dyn AuditSink>,
     ) -> Arc<Self> {
+        let tasks = Store::new(knobs.permits);
         let deps = Arc::new(Deps {
             scrubber,
             log,
@@ -161,6 +177,7 @@ impl Gateway {
             rejected_hash: Mutex::new(None),
             shutdown_tx,
             active_calls: Arc::new(AtomicUsize::new(0)),
+            tasks,
         });
         gw.register_secrets(&gw.reloader.snapshot());
         gw
@@ -245,15 +262,18 @@ impl Gateway {
 
     /// Cancel in-flight calls (stdin EOF / shutdown).
     pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        // Not `send`: with no receiver it keeps the old value, and a background call that
+        // was not polled yet subscribes later.
+        self.shutdown_tx.send_replace(true);
     }
 
     pub async fn close_all(&self) {
         self.registry.close_all().await;
     }
 
-    /// Close idle stdio children; called periodically.
+    /// Close idle stdio children and drop expired results; called periodically.
     pub async fn idle_sweep(&self) {
+        self.tasks.purge();
         self.registry.idle_sweep(self.deps.knobs.idle_close).await;
     }
 
@@ -733,24 +753,96 @@ impl Gateway {
         cancel: CancelFuture,
         progress: Option<mpsc::UnboundedSender<ProgressMsg>>,
     ) -> Value {
-        let snap = self.check_reload();
-        let Some(cfg) = snap.server(&a.server) else {
-            return self.error_reply(
-                &a.server,
-                None,
-                "gateway",
-                &format!(
-                    "unknown server {:?}; known servers: {}",
-                    a.server,
-                    snap.visible_server_names().join(", ")
-                ),
-            );
+        let snap = match self.admit(&a) {
+            Ok(s) => s,
+            Err(reply) => return reply,
         };
-        let arg_value = Value::Object(a.args.clone().unwrap_or_default());
-        let rec = CallRecord {
+        match self.prepare(snap, a, None) {
+            Ok(p) => self.run(p, cancel, progress).await.1,
+            Err(reply) => reply,
+        }
+    }
+
+    /// Start a call as a background task. `Err` is a refusal: an ordinary answer to a call
+    /// that was not sent. The call is cancelled only through
+    /// [`Gateway::cancel_background`] or a shutdown, and forwards no progress.
+    pub fn call_background(self: &Arc<Self>, a: CallArgs) -> Result<View, Value> {
+        let snap = self.admit(&a)?;
+        let Some(cfg) = snap.server(&a.server) else {
+            return Err(self.unknown_server(&snap, &a.server));
+        };
+        let limit_s = Self::timeout_for(cfg, &a.tool);
+        let mut reserved = match self.tasks.reserve(&a.server, &a.tool, true, limit_s) {
+            Ok(r) => r,
+            Err(m) => {
+                self.deps.log.write("warn", Some(&a.server), &m);
+                return Err(self.error_reply(&a.server, Some(cfg), "gateway", &m));
+            }
+        };
+        let suffix = self.background_suffix(&reserved.id, &a.tool);
+        let lost = "the gateway could not keep the reply of this call (too large, or an internal \
+                    error); it may have executed; do not blindly retry";
+        let mut fallback = self.error_reply(&a.server, Some(cfg), "gateway", lost);
+        tag_first_line(&mut fallback, &suffix);
+        let p = self.prepare(snap, a, Some(&reserved.id))?;
+        reserved.start(fallback);
+        let view = reserved.view();
+        let gw = Arc::clone(self);
+        tokio::spawn(async move {
+            let (outcome, mut reply) = gw.run(p, reserved.cancelled(), None).await;
+            tag_first_line(&mut reply, &suffix);
+            let end = if reserved.cancel_requested()
+                && matches!(outcome, Outcome::Cancelled | Outcome::NotSent(_))
+            {
+                let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+                End::Cancelled(text.to_string())
+            } else {
+                End::Completed(reply)
+            };
+            reserved.finish(end);
+        });
+        Ok(view)
+    }
+
+    /// The background call with this id; `None` if unknown, expired or evicted.
+    pub fn background(&self, id: &str) -> Option<View> {
+        self.tasks.get(id)
+    }
+
+    /// Ask a background call to stop; false for an unknown id.
+    pub fn cancel_background(&self, id: &str) -> bool {
+        self.tasks.cancel(id)
+    }
+
+    /// What the label of a background result adds: the tool name scrubbed, on one line.
+    pub(crate) fn background_suffix(&self, id: &str, tool: &str) -> String {
+        task_suffix(id, &label_reason(&self.deps.scrubber, tool))
+    }
+
+    fn unknown_server(&self, snap: &Snapshot, server: &str) -> Value {
+        self.error_reply(
+            server,
+            None,
+            "gateway",
+            &format!(
+                "unknown server {server:?}; known servers: {}",
+                snap.visible_server_names().join(", ")
+            ),
+        )
+    }
+
+    fn call_record(
+        &self,
+        snap: &Snapshot,
+        prod: bool,
+        a: &CallArgs,
+        arg_value: &Value,
+        task_id: Option<&str>,
+    ) -> CallRecord {
+        CallRecord {
             call_id: self.next_call.fetch_add(1, Ordering::SeqCst),
             server: a.server.clone(),
-            prod: cfg.prod,
+            prod,
             profile: snap.profile.clone(),
             tool: a.tool.clone(),
             arg_keys: a
@@ -759,11 +851,22 @@ impl Gateway {
                 .map(|m| m.keys().cloned().collect())
                 .unwrap_or_default(),
             arg_bytes: arg_value.to_string().len(),
+            task_id: task_id.map(str::to_string),
+        }
+    }
+
+    /// The reload check, a known server and the policy.
+    fn admit(&self, a: &CallArgs) -> Result<Arc<Snapshot>, Value> {
+        let snap = self.check_reload();
+        let Some(cfg) = snap.server(&a.server) else {
+            return Err(self.unknown_server(&snap, &a.server));
         };
         // Policy first: nothing is connected for a denied call.
         if !snap.is_allowed(&a.server, &a.tool) {
-            self.audit.policy_deny(&rec);
-            return self.error_reply(
+            let arg_value = Value::Object(a.args.clone().unwrap_or_default());
+            self.audit
+                .policy_deny(&self.call_record(&snap, cfg.prod, a, &arg_value, None));
+            return Err(self.error_reply(
                 &a.server,
                 Some(cfg),
                 "gateway",
@@ -771,8 +874,24 @@ impl Gateway {
                     "tool {:?} is not allowed by policy on this server; nothing was connected or sent",
                     a.tool
                 ),
-            );
+            ));
         }
+        Ok(snap)
+    }
+
+    /// The `call-started` record and the arguments of the reserved names; nothing is
+    /// connected.
+    fn prepare(
+        &self,
+        snap: Arc<Snapshot>,
+        a: CallArgs,
+        task_id: Option<&str>,
+    ) -> Result<Prepared, Value> {
+        let Some(cfg) = snap.server(&a.server) else {
+            return Err(self.unknown_server(&snap, &a.server));
+        };
+        let arg_value = Value::Object(a.args.clone().unwrap_or_default());
+        let rec = self.call_record(&snap, cfg.prod, &a, &arg_value, task_id);
         // The call-started record is written before anything is sent. If it cannot be
         // written the call is refused (not sent): an unaudited call must not happen.
         if let Err(e) = self.audit.call_started(&rec) {
@@ -781,12 +900,12 @@ impl Gateway {
                 Some(&a.server),
                 &format!("call of {:?} refused: {e}", a.tool),
             );
-            return self.error_reply(
+            return Err(self.error_reply(
                 &a.server,
                 Some(cfg),
                 "gateway",
                 &format!("not sent: the audit record of this call could not be written ({e}); see mcp_log(server=\"{}\")", a.server),
-            );
+            ));
         }
         self.active_calls.fetch_add(1, Ordering::SeqCst);
         let t0 = Instant::now();
@@ -797,11 +916,40 @@ impl Gateway {
             active: self.active_calls.clone(),
             done: false,
         };
-        let (outcome, reply) = self
-            .call_inner(&snap, cfg, &a, arg_value, cancel, progress, t0)
-            .await;
-        guard.finish(&outcome);
-        reply
+        // A read's argument is checked before anything is connected.
+        let uri = match (a.tool == RESOURCES_READ)
+            .then(|| resources::uri_arg(a.args.as_ref()))
+            .transpose()
+        {
+            Ok(u) => u,
+            Err(m) => {
+                let e = GwError::gateway(m);
+                guard.finish(&Outcome::NotSent(self.sc(&e.message)));
+                return Err(self.gw_error_reply(&a.server, Some(cfg), &e));
+            }
+        };
+        let timeout_s = Self::timeout_for(cfg, &a.tool);
+        Ok(Prepared {
+            snap,
+            a,
+            arg_value,
+            t0,
+            timeout_s,
+            uri,
+            guard,
+        })
+    }
+
+    /// Send a prepared call and write its `call-finished` record.
+    async fn run(
+        &self,
+        p: Prepared,
+        cancel: CancelFuture,
+        progress: Option<mpsc::UnboundedSender<ProgressMsg>>,
+    ) -> (Outcome, Value) {
+        let (outcome, reply) = self.call_inner(&p, cancel, progress).await;
+        p.guard.finish(&outcome);
+        (outcome, reply)
     }
 
     /// Wait (up to `max`) for `mcp_call`s in flight to finish and write their records.
@@ -896,40 +1044,42 @@ impl Gateway {
         json!({"content": [text_block(&self.sc(msg))], "isError": true})
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn call_inner(
         &self,
-        snap: &Arc<Snapshot>,
-        cfg: &ServerConfig,
-        a: &CallArgs,
-        arg_value: Value,
+        p: &Prepared,
         mut cancel: CancelFuture,
         progress: Option<mpsc::UnboundedSender<ProgressMsg>>,
-        t0: Instant,
     ) -> (Outcome, Value) {
+        let Prepared {
+            snap,
+            a,
+            arg_value,
+            t0,
+            timeout_s,
+            uri,
+            ..
+        } = p;
+        let timeout_s = *timeout_s;
         let server = a.server.as_str();
+        let Some(cfg) = snap.server(server) else {
+            let e = GwError::gateway("server is no longer in the active profile");
+            return (
+                Outcome::NotSent(self.sc(&e.message)),
+                self.gw_error_reply(server, None, &e),
+            );
+        };
         let mut shutdown = self.shutdown_tx.subscribe();
         let interrupted_e = || {
             GwError::gateway("not sent: cancelled by the caller or the gateway is shutting down")
         };
-        let timeout_s = Self::timeout_for(cfg, &a.tool);
-        let deadline = t0 + Duration::from_secs(timeout_s);
+        let deadline = *t0 + Duration::from_secs(timeout_s);
         let not_sent = |this: &Self, e: &GwError| {
             (
                 Outcome::NotSent(this.sc(&e.message)),
                 this.gw_error_reply(server, Some(cfg), e),
             )
         };
-
-        // A read's argument is checked before anything is connected.
-        let is_read = a.tool == RESOURCES_READ;
-        let read_uri = match is_read
-            .then(|| resources::uri_arg(a.args.as_ref()))
-            .transpose()
-        {
-            Ok(u) => u,
-            Err(m) => return not_sent(self, &GwError::gateway(m)),
-        };
+        let is_read = uri.is_some();
 
         let Some((slot, _guard)) = self.registry.acquire(snap, server) else {
             let e = GwError::gateway("server is no longer in the active profile");
@@ -976,7 +1126,7 @@ impl Gateway {
         };
 
         // `unchecked`: why the arguments were not validated (None: they were).
-        let (request, unchecked) = match read_uri {
+        let (request, unchecked) = match uri {
             Some(uri) => {
                 if !slot.has_resources() {
                     let e = GwError::gateway(
@@ -985,7 +1135,7 @@ impl Gateway {
                     return not_sent(self, &e);
                 }
                 (
-                    ChildRequest::ReadResource { uri },
+                    ChildRequest::ReadResource { uri: uri.clone() },
                     Some("resources/read has no input schema".to_string()),
                 )
             }
@@ -1029,7 +1179,7 @@ impl Gateway {
                 let Some(tool_json) = tool_json else {
                     return not_sent(self, &unknown_tool());
                 };
-                let check = |t: &Value| t.get("inputSchema").map(|s| validate(s, &arg_value));
+                let check = |t: &Value| t.get("inputSchema").map(|s| validate(s, arg_value));
 
                 let mut checked = check(&tool_json);
                 // A cached schema may be out of date: read it again before refusing.

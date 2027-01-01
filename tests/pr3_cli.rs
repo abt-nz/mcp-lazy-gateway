@@ -45,6 +45,7 @@ fn audit_verify_accepts_an_intact_file_and_names_the_first_broken_line() {
             tool: "get_page".into(),
             arg_keys: vec!["id".into()],
             arg_bytes: 8,
+            task_id: None,
         })
         .unwrap();
     }

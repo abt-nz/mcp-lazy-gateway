@@ -301,6 +301,7 @@ async fn mcp_log_reads_log_and_audit_feed_of_the_active_profile() {
         tool: tool.into(),
         arg_keys: vec![],
         arg_bytes: 2,
+        task_id: None,
     };
     other.call_started(&rec("from-other-process")).unwrap();
     foreign.call_started(&rec("from-foreign-profile")).unwrap();
