@@ -723,6 +723,46 @@ async fn a_reload_of_the_spec_wakes_the_wait_and_does_not_wait_for_it() {
     ));
     assert_eq!(fake.subscribes(), 1);
     assert!(!is_error(&h.result(&slow).await));
+
+    // the new connection never had that subscription: a finished call does not spare the
+    // first wait on it the round that subscribes before the state is read
+    warm(&h, "web").await;
+    assert_check(&wait(&h, "web", URI).await, "web", URI, LOST);
+    let w = parked(&h, &fake, URI, 2).await;
+    push(&fake, URI, None).await;
+    assert_updated(&w.answer().await, "web", URI, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reinitialisation_does_not_leave_the_wait_refused() {
+    let (fake, h) = warm_web(json!({})).await;
+    wait_until("the stream", || fake.open_streams() == 1).await;
+    fake.expire_session();
+    fake.state.fail_inits.store(1, Ordering::SeqCst);
+    // the 404, then the initialize that fails
+    h.call("web", "echo", json!({"text": "x"})).await;
+    assert_check(&wait(&h, "web", URI).await, "web", URI, LOST);
+    assert_eq!(fake.subscribed(), [URI]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_subscription_above_the_cap_is_unsubscribed_at_the_child() {
+    let fake = child().await;
+    // no call has finished: every first wait answers at once, its URI subscribed
+    let h = harness(&web_config(&fake, json!({})));
+    let cap = mcp_lazy_gateway::updates::MAX_SUBSCRIPTIONS;
+    for i in 0..=cap {
+        let uri = format!("x://job/{i}");
+        assert_check(&wait(&h, "web", &uri).await, "web", &uri, FIRST);
+    }
+    wait_until("the unsubscribe", || {
+        !fake.state.unsubscribed.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(*fake.state.unsubscribed.lock().unwrap(), ["x://job/0"]);
+    // it is subscribed again, not taken for subscribed
+    assert_check(&wait(&h, "web", "x://job/0").await, "web", "x://job/0", FIRST);
+    assert_eq!(fake.subscribes(), cap + 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -965,6 +1005,19 @@ async fn a_wait_cancelled_before_the_subscribe_is_not_sent() {
     assert!(text_of(&r).contains("not sent"), "{r}");
     assert!(matches!(last_outcome(&h), Outcome::NotSent(_)));
     assert_eq!(fake.subscribes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_cancelled_while_the_subscribe_is_out_tells_the_child() {
+    let (fake, h) = warm_web(json!({})).await;
+    fake.state.subscribe_hangs.store(true, Ordering::SeqCst);
+    let w = Waiting::start(&h, "web", URI);
+    wait_until("the subscribe", || fake.subscribes() == 1).await;
+    w.cancel.send(()).unwrap();
+    let r = w.task.await.unwrap();
+    assert_gateway_error(&r, "the wait was cancelled; no update was taken");
+    assert_eq!(last_outcome(&h), Outcome::Cancelled);
+    wait_until("the cancel at the child", || fake.cancels() == 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -466,6 +466,50 @@ async fn a_uri_that_was_waited_for_again_is_not_the_oldest() {
     assert_eq!(u.confirm(&t).1.as_deref(), Some("x://s/1"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_loss_does_not_free_the_places_in_a_session_that_lives_on() {
+    let (u, _) = full();
+    u.lost(LossReason::Overflow);
+    let t = new_ticket(&u, "x://s/new");
+    assert_eq!(u.confirm(&t).1.as_deref(), Some("x://s/0"));
+
+    // a new session holds nothing
+    let (u, _) = full();
+    u.lost(LossReason::ConnectionLost);
+    u.open(true);
+    let t = new_ticket(&u, "x://s/new");
+    assert_eq!(u.confirm(&t).1, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_uri_that_is_being_unsubscribed_is_not_settled() {
+    let (u, _) = full();
+    let t = new_ticket(&u, "x://s/new");
+    assert_eq!(u.confirm(&t).1.as_deref(), Some("x://s/0"));
+    u.settled("x://s/1").await;
+    let limit = Duration::from_secs(60);
+    assert!(tokio::time::timeout(limit, u.settled("x://s/0"))
+        .await
+        .is_err());
+    u.unsubscribed("x://s/0");
+    u.settled("x://s/0").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_turns_out_not_to_exist_wakes_the_wait() {
+    let (u, conn) = warm_http();
+    let t = park(&u, URI);
+    assert!(!u.reinitialised());
+    u.on_get(conn, false, GetResult::NoSse);
+    assert_eq!(seen(&u, &t).await, "Lost(connection lost)");
+    assert_eq!(state(&u).await, "Absent");
+
+    u.on_initialize(conn);
+    assert!(u.reinitialised());
+    u.open(false);
+    assert!(!u.reinitialised());
+}
+
 // ------------------------------------------------------- the reports of the HTTP wrapper
 
 #[tokio::test(start_paused = true)]

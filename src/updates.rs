@@ -5,7 +5,7 @@
 //!
 //! Its lock is a leaf: it is never held over an await, and no other lock is taken under it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -125,8 +125,13 @@ struct Inner {
     /// A call has finished in this child session.
     call_finished: bool,
     stream: StreamState,
-    /// Subscribed in this session, least recently waited first.
-    subs: VecDeque<String>,
+    /// What the child session holds, least recently waited first; only a new session
+    /// empties it.
+    held: VecDeque<String>,
+    /// Those of `held` whose subscription counts: none was lost since it was accepted.
+    subs: HashSet<String>,
+    /// Given up; the `resources/unsubscribe` is still out.
+    leaving: HashSet<String>,
     seen: HashMap<String, Entry>,
 }
 
@@ -137,6 +142,20 @@ impl Inner {
         self.subs.clear();
         self.seen.clear();
         self.call_finished = false;
+    }
+
+    /// Count a subscription the child accepted; returns the one that has to make room
+    /// ([`MAX_SUBSCRIPTIONS`]).
+    fn hold(&mut self, uri: &str) -> Option<String> {
+        self.held.retain(|u| u != uri);
+        self.held.push_back(uri.to_string());
+        if self.held.len() <= MAX_SUBSCRIPTIONS {
+            return None;
+        }
+        let old = self.held.pop_front()?;
+        self.subs.remove(&old);
+        self.leaving.insert(old.clone());
+        Some(old)
     }
 
     /// Why a subscription confirmed now may have missed an update.
@@ -179,7 +198,9 @@ impl Updates {
                 last_loss: LossReason::FirstWait,
                 call_finished: false,
                 stream: StreamState::Pending,
-                subs: VecDeque::new(),
+                held: VecDeque::new(),
+                subs: HashSet::new(),
+                leaving: HashSet::new(),
                 seen: HashMap::new(),
             }),
             wake: watch::channel(()).0,
@@ -212,6 +233,7 @@ impl Updates {
         self.change(|i| {
             i.conn += 1;
             i.inits = 0;
+            i.held.clear();
             i.stream = if stdio {
                 StreamState::Open
             } else {
@@ -264,15 +286,12 @@ impl Updates {
     pub fn begin(&self, uri: &str) -> Begin {
         self.change(|i| {
             // The URI waited on last is given up last.
-            let subscribed = match i.subs.iter().position(|u| u == uri) {
-                Some(at) => {
-                    if let Some(u) = i.subs.remove(at) {
-                        i.subs.push_back(u);
-                    }
-                    true
+            if let Some(at) = i.held.iter().position(|u| u == uri) {
+                if let Some(u) = i.held.remove(at) {
+                    i.held.push_back(u);
                 }
-                None => false,
-            };
+            }
+            let subscribed = i.subs.contains(uri);
             if let Some(entry) = i.seen.get_mut(uri).filter(|e| !e.taken) {
                 entry.taken = true;
                 return Begin::Remembered(entry.meta.clone());
@@ -294,23 +313,36 @@ impl Updates {
     /// one that made room ([`MAX_SUBSCRIPTIONS`]).
     pub fn confirm(&self, t: &Ticket) -> (Confirm, Option<String>) {
         self.change(|i| {
+            let old = i.hold(&t.uri);
             if i.losses != t.losses {
-                // Accepted by a session that may be gone: do not count it.
-                return (Confirm::Check(i.last_loss), None);
+                // Accepted by a session that may be gone: it does not count.
+                return (Confirm::Check(i.last_loss), old);
             }
-            i.subs.retain(|u| *u != t.uri);
-            i.subs.push_back(t.uri.clone());
-            let old = if i.subs.len() > MAX_SUBSCRIPTIONS {
-                i.subs.pop_front()
-            } else {
-                None
-            };
+            i.subs.insert(t.uri.clone());
             let confirm = match i.take_after(&t.uri, t.seq) {
                 Some(meta) => Confirm::Updated(meta),
                 None => i.doubt().map_or(Confirm::Park, Confirm::Check),
             };
             (confirm, old)
         })
+    }
+
+    /// The `resources/unsubscribe` of `uri` is over.
+    pub fn unsubscribed(&self, uri: &str) {
+        self.change(|i| i.leaving.remove(uri));
+    }
+
+    /// Resolves when no `resources/unsubscribe` of `uri` is out: a subscribe sent before
+    /// that could be overtaken by it.
+    pub async fn settled(&self, uri: &str) {
+        let mut rx = self.wake.subscribe();
+        loop {
+            rx.mark_unchanged();
+            if !self.lock().leaving.contains(uri) {
+                return;
+            }
+            let _ = rx.changed().await;
+        }
     }
 
     fn seen_since(&self, t: &Ticket) -> Option<Seen> {
@@ -359,6 +391,11 @@ impl Updates {
             .unwrap_or(StreamState::Pending)
     }
 
+    /// Whether the current connection has begun a second session.
+    pub fn reinitialised(&self) -> bool {
+        self.lock().inits > 1
+    }
+
     /// An `initialize` request is about to be sent. A second one on a connection is a new
     /// session: the subscriptions are gone.
     pub fn on_initialize(&self, conn: u64) {
@@ -366,6 +403,7 @@ impl Updates {
             i.inits = i.inits.saturating_add(1);
             if i.inits > 1 {
                 i.lose(LossReason::ConnectionLost);
+                i.held.clear();
                 i.stream = StreamState::Pending;
             }
         });

@@ -7,19 +7,23 @@
 //! matching slot or gets a private slot that is closed when the call ends; it never retires
 //! the newer generation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::child::{ChildSlot, ConnSpec, Deps, InflightGuard};
 use crate::config::Snapshot;
+use crate::updates::LossReason;
 
 #[derive(Default)]
 struct Inner {
     slots: HashMap<String, Arc<ChildSlot>>,
     /// The snapshot the registry was last synced to.
     current: Option<Arc<Snapshot>>,
+    /// Servers whose slot was retired. The slot that replaces it starts with a loss: what
+    /// was subscribed through the old one is gone.
+    retired: HashSet<String>,
 }
 
 pub struct Registry {
@@ -64,6 +68,7 @@ impl Registry {
         for name in stale {
             if let Some(slot) = g.slots.remove(&name) {
                 slot.retire();
+                g.retired.insert(name);
             }
         }
     }
@@ -97,9 +102,13 @@ impl Registry {
             None => {
                 if let Some(old) = g.slots.remove(name) {
                     old.retire();
+                    g.retired.insert(name.to_string());
                 }
                 let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
                 let s = ChildSlot::new(name, generation, cfg, self.deps.clone());
+                if g.retired.contains(name) {
+                    s.updates.lost(LossReason::ConnectionLost);
+                }
                 g.slots.insert(name.to_string(), s.clone());
                 s
             }

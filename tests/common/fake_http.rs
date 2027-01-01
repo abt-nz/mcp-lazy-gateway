@@ -67,6 +67,12 @@ pub struct State {
     pub read_results: Mutex<HashMap<String, Value>>,
     /// `tools/list` POSTs that reached the server.
     pub lists: AtomicUsize,
+    /// `initialize` requests still to be answered with a 500.
+    pub fail_inits: AtomicUsize,
+    /// When true, `resources/subscribe` is never answered.
+    pub subscribe_hangs: AtomicBool,
+    /// The URIs of the `resources/unsubscribe` requests, in order.
+    pub unsubscribed: Mutex<Vec<String>>,
     /// `resources/subscribe` POSTs that reached the server.
     pub subscribes: AtomicUsize,
     /// When true, `tools/list` also lists a tool named `resources/read`.
@@ -630,6 +636,13 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
     let rpc = |result: Value| json!({"jsonrpc": "2.0", "id": id.clone(), "result": result});
     match method.as_str() {
         "initialize" => {
+            let fail = state
+                .fail_inits
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if fail.is_ok() {
+                respond(&mut sock, 500, &[], None).await;
+                return;
+            }
             let n = state.next_session.fetch_add(1, Ordering::SeqCst);
             let pv = params
                 .get("protocolVersion")
@@ -662,6 +675,10 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
             respond(&mut sock, 200, session, Some(body)).await;
         }
         "resources/subscribe" if state.subscribe_cap.load(Ordering::SeqCst) => {
+            if state.subscribe_hangs.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                return;
+            }
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             if state.subscribe_fails.load(Ordering::SeqCst) {
                 let body = json!({"jsonrpc": "2.0", "id": id,
@@ -685,6 +702,8 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
             respond(&mut sock, 200, &[], Some(rpc(json!({})))).await;
         }
         "resources/unsubscribe" if state.subscribe_cap.load(Ordering::SeqCst) => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            state.unsubscribed.lock().unwrap().push(uri.to_string());
             respond(&mut sock, 200, &[], Some(rpc(json!({})))).await;
         }
         "tools/list" if !state.no_tools.load(Ordering::SeqCst) => {

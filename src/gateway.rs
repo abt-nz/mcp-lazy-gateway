@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use rmcp::service::{Peer, RoleClient};
 use serde_json::{json, Map, Value};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::audit::{AuditSink, CallRecord, Outcome, ReloadRecord};
@@ -1523,6 +1523,11 @@ impl Gateway {
                 _ = interrupted(cancel, &mut shutdown) => return Err(refuse(interrupted_e())),
                 r = tokio::time::timeout_at(deadline, slot.updates.stream(STREAM_OPEN_WAIT)) => r,
             };
+            // The recovery of a lost session failed: no GET follows on this connection.
+            let stream = stream.map(|s| match s {
+                StreamState::Pending if slot.updates.reinitialised() => StreamState::Down,
+                s => s,
+            });
             match stream {
                 Ok(StreamState::Open) => break peer,
                 // One new connection, unless other calls still run on this one.
@@ -1665,22 +1670,39 @@ impl Gateway {
         deadline: Instant,
         cancel: &mut CancelFuture,
     ) -> Subscribe {
+        // An unsubscribe of this URI that is still out must not overtake the subscribe.
+        tokio::select! {
+            biased;
+            _ = &mut *cancel => return Subscribe::Cancelled,
+            _ = tokio::time::timeout_at(deadline, slot.updates.settled(ticket.uri())) => {}
+        }
         let request = ChildRequest::Subscribe {
             uri: ticket.uri().to_string(),
         };
+        // `send_call` would use the cancel future up: it is watched here and passed on.
+        let (stop, stopped) = oneshot::channel::<()>();
         let send = slot.send_call(
             peer,
             request,
             deadline.min(Instant::now() + SUBSCRIBE_TIMEOUT),
-            // `send_call` would use the cancel future up: it is watched here instead.
-            Box::pin(std::future::pending()),
+            Box::pin(async move {
+                if stopped.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }),
             self.shutdown_tx.subscribe(),
             None,
         );
+        tokio::pin!(send);
         let outcome = tokio::select! {
             biased;
-            _ = &mut *cancel => return Subscribe::Cancelled,
-            r = send => r,
+            _ = &mut *cancel => {
+                // Lets `send_call` send `notifications/cancelled` to the child.
+                let _ = stop.send(());
+                send.await;
+                return Subscribe::Cancelled;
+            }
+            r = &mut send => r,
         };
         match outcome {
             SendOutcome::Done(_) => {
@@ -1701,13 +1723,14 @@ impl Gateway {
             let _ = slot
                 .send_call(
                     &peer,
-                    ChildRequest::Unsubscribe { uri },
+                    ChildRequest::Unsubscribe { uri: uri.clone() },
                     Instant::now() + SUBSCRIBE_TIMEOUT,
                     Box::pin(std::future::pending()),
                     shutdown,
                     None,
                 )
                 .await;
+            slot.updates.unsubscribed(&uri);
         });
     }
 
