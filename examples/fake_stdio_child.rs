@@ -43,8 +43,10 @@ fn tool_defs(late: bool) -> Vec<Value> {
         );
     }
     if std::env::var_os("FAKE_RECORD").is_some() {
-        v.push(json!({"name": "hang", "description": "Never answers, keeps reading",
-                      "inputSchema": {"type": "object"}}));
+        v.push(
+            json!({"name": "hang", "description": "Never answers, keeps reading",
+                      "inputSchema": {"type": "object"}}),
+        );
     }
     if late {
         v.push(json!({"name": "late", "description": "Appears after bump",

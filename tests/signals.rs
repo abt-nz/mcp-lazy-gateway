@@ -84,9 +84,11 @@ impl Rig {
         self.next_id += 1;
         let id = self.next_id;
         self.wire
-            .send(json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {
+            .send(
+                json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {},
-                "clientInfo": {"name": "sig-test", "version": "0.0.1"}}}))
+                "clientInfo": {"name": "sig-test", "version": "0.0.1"}}}),
+            )
             .await;
         let answer = self.wire.recv_id(id).await;
         assert!(answer.get("result").is_some(), "{answer}");
@@ -148,10 +150,7 @@ impl Rig {
 
     /// The gateway exits with code 0 within `max` of `t0`, and its audit file verifies.
     async fn exited(&mut self, t0: Instant, max: Duration, what: &str) {
-        let status = self
-            .wire
-            .wait_exit(max.saturating_sub(t0.elapsed()))
-            .await;
+        let status = self.wire.wait_exit(max.saturating_sub(t0.elapsed())).await;
         report(what, "exit", t0.elapsed());
         assert_orderly(status, what);
         let path = self.audit_file().expect("an audit file");
