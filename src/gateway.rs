@@ -1319,7 +1319,10 @@ impl Gateway {
                 res.insert("_meta".into(), Value::Object(meta));
                 (Outcome::Ok { child_error }, Value::Object(res))
             }
-            other => self.failed(p, cfg, &slot, unchecked.as_deref(), other).await,
+            other => {
+                self.failed(p, cfg, &slot, unchecked.as_deref(), other)
+                    .await
+            }
         }
     }
 

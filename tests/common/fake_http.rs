@@ -121,7 +121,10 @@ impl State {
         if !self.event_ids.load(Ordering::SeqCst) {
             return String::new();
         }
-        format!("id: ev-{}\n", self.next_event.fetch_add(1, Ordering::SeqCst))
+        format!(
+            "id: ev-{}\n",
+            self.next_event.fetch_add(1, Ordering::SeqCst)
+        )
     }
 
     /// Send `notifications/resources/updated` on every open stream; how many took it.

@@ -710,7 +710,10 @@ async fn a_reload_of_the_spec_wakes_the_wait_and_does_not_wait_for_it() {
     let slow = h.start("web", "sleep", json!({"ms": 4000})).unwrap();
     wait_until("the call at the child", || fake.received() == 2).await;
     let w = parked(&h, &fake, URI, 1).await;
-    h.rewrite_config(&web_config(&fake, json!({"headers": {"X-Example": "example-header-value"}})));
+    h.rewrite_config(&web_config(
+        &fake,
+        json!({"headers": {"X-Example": "example-header-value"}}),
+    ));
     h.gw.servers().await;
     assert_check(&w.answer().await, "web", URI, LOST);
     // woken although another call still holds the old connection open

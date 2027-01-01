@@ -478,7 +478,10 @@ async fn the_stream_is_open_on_stdio_and_pending_on_http_until_the_get() {
     let conn = u.open(false);
     let t0 = tokio::time::Instant::now();
     assert_eq!(state(&u).await, "Pending");
-    assert!(t0.elapsed() >= Duration::from_secs(5), "it waits while pending");
+    assert!(
+        t0.elapsed() >= Duration::from_secs(5),
+        "it waits while pending"
+    );
 
     let waiting = {
         let u = u.clone();
