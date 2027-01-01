@@ -35,7 +35,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - SIGINT, SIGTERM and SIGHUP end the serving gateway the same way as a closed stdin, with exit code 0: calls
   in flight are cancelled on the child and recorded as `aborted` or `not-sent`. Before, the signal killed the
-  gateway at once; Claude Code sends SIGINT and SIGTERM when it exits.
+  gateway at once; Claude Code sends SIGINT and SIGTERM when it exits. A shutdown no longer waits for the token
+  refresh of a call that was answered 401, and closes the children all at once.
 
 ## [0.6.0] - 2027-01-01
 

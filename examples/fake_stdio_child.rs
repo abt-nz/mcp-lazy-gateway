@@ -264,4 +264,9 @@ fn main() {
             }
         }
     }
+    // The end of stdin, noted a while later: a child that is killed right away leaves no note.
+    if std::env::var_os("FAKE_RECORD").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        record(&json!({"eof": true}).to_string());
+    }
 }

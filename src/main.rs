@@ -630,10 +630,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             .map_err(|e| format!("MCP server error: {e:?}"))?;
         Ok::<(), String>(())
     };
-    tokio::pin!(serving);
+    tokio::pin!(serving, signalled);
     let (result, by_signal) = tokio::select! {
         r = &mut serving => (r, false),
-        _ = signalled => (Ok(()), true),
+        _ = &mut signalled => (Ok(()), true),
     };
 
     // stdin closed, the server stopped or a signal: cancel in-flight calls, give them a
@@ -643,11 +643,17 @@ async fn run(cli: Cli) -> Result<(), String> {
     gateway.shutdown();
     gateway.drain(Duration::from_secs(3)).await;
     sweeper.abort();
-    if by_signal {
-        // A child that does not exit must not hold up the process.
-        let _ = tokio::time::timeout(SIGNAL_CLOSE_LIMIT, gateway.close_all()).await;
-    } else {
-        gateway.close_all().await;
+    // A child that does not exit must not hold up the process after a signal, also one that
+    // arrives once the shutdown has begun. Without a signal the close is not limited.
+    let close = gateway.close_all();
+    tokio::pin!(close);
+    let closed = !by_signal
+        && tokio::select! {
+            _ = &mut close => true,
+            _ = &mut signalled => false,
+        };
+    if !closed {
+        let _ = tokio::time::timeout(SIGNAL_CLOSE_LIMIT, close).await;
     }
     result
 }

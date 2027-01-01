@@ -16,7 +16,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_mcp-lazy-gateway");
 
 /// From the first signal to the audit record and the cancel at a healthy child. The target is
 /// about 300 ms; the bound leaves room for a busy runner and stays far below rmcp's 5 s drain.
-const RECORD_MAX: Duration = Duration::from_secs(2);
+const RECORD_MAX: Duration = Duration::from_secs(1);
 /// From the first signal to the exit with healthy children.
 const EXIT_MAX: Duration = Duration::from_secs(5);
 /// From the first signal to the exit with a child that ignores the closing of its stdin.
@@ -444,6 +444,99 @@ async fn a_child_that_never_answers_does_not_hold_up_the_exit() {
     .await;
     let children = started();
     rig.exited(t0, HUNG_EXIT_MAX, what).await;
+    for child in children {
+        wait_until("the child is closed", || gone(child)).await;
+    }
+}
+
+/// A `/bin/sh` child that never answers `initialize` and does not look at its stdin.
+fn silent_server(pids: &Path) -> Value {
+    let script = format!("echo $$ >> '{}'; exec sleep 600", pids.display());
+    json!({"transport": "stdio", "command": "/bin/sh", "args": ["-c", script],
+           "description": "Never answers", "allow": ["*"]})
+}
+
+fn pids_in(path: &Path) -> Vec<u32> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
+/// The signal comes after the end of stdin, while the close of a child is stuck behind a
+/// connect in flight: it bounds the close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_after_stdin_eof_ends_a_stuck_close() {
+    let what = "EOF, then SIGTERM";
+    let dir = TmpDir::new("sig-eof");
+    let pids = dir.path("pids");
+    let servers = json!({"dumb": silent_server(&pids)});
+    let mut rig = Rig::with(dir, servers);
+    rig.ok("server/discover", json!({})).await;
+    rig.send(
+        "tools/call",
+        json!({"name": "mcp_tools", "arguments": {"server": "dumb"}}),
+    )
+    .await;
+    wait_until("the child starts", || pids_in(&pids).len() == 1).await;
+    rig.wire.close_stdin();
+    // Past rmcp's drain (5 s) and the gateway's own (3 s): only the close is left, and it
+    // waits for the connect (30 s).
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let children = pids_in(&pids);
+    let pid = rig.wire.pid();
+    assert!(!gone(pid), "the close is still stuck");
+    let t0 = Instant::now();
+    signal(pid, libc::SIGTERM);
+    rig.exited(t0, HUNG_EXIT_MAX, what).await;
+    for child in children {
+        wait_until("the child is closed", || gone(child)).await;
+    }
+}
+
+/// Connects in flight to several silent children do not keep a healthy child from being
+/// closed in order: its stdin ends and it has the time to exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stuck_children_do_not_keep_a_healthy_one_from_its_close() {
+    let what = "healthy child+stuck ones";
+    let dir = TmpDir::new("sig-mixed");
+    let record = dir.path("record.jsonl").display().to_string();
+    let pids = dir.path("pids");
+    // The slots are closed in no fixed order, so several stuck ones.
+    let stuck = ["s1", "s2", "s3", "s4"];
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        "local".into(),
+        stdio_server(json!({"env": {"FAKE_RECORD": record}})),
+    );
+    for name in stuck {
+        servers.insert(name.into(), silent_server(&pids));
+    }
+    let mut rig = Rig::with(dir, Value::Object(servers));
+    rig.ok("server/discover", json!({})).await;
+    rig.ok("tools/call", mcp_call("local", "echo", json!({})))
+        .await;
+    for name in stuck {
+        rig.send(
+            "tools/call",
+            json!({"name": "mcp_tools", "arguments": {"server": name}}),
+        )
+        .await;
+    }
+    wait_until("the stuck children start", || pids_in(&pids).len() == 4).await;
+
+    let children = pids_in(&pids);
+    let t0 = Instant::now();
+    signal(rig.wire.pid(), libc::SIGTERM);
+    rig.exited(t0, HUNG_EXIT_MAX, what).await;
+    // Written a while after the end of stdin, so a child that was killed has none.
+    assert!(
+        rig.record().iter().any(|m| m["eof"] == true),
+        "the healthy child was not closed in order: {:?}",
+        rig.record()
+    );
     for child in children {
         wait_until("the child is closed", || gone(child)).await;
     }
