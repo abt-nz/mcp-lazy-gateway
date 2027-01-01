@@ -20,4 +20,6 @@ pub mod registry;
 pub mod resources;
 pub mod scrub;
 pub mod server;
+pub mod updates;
 pub mod validate;
+pub mod watch_client;

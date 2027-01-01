@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rmcp::service::{Peer, RoleClient};
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -25,8 +26,12 @@ use crate::error::{cap_chars, AuthHint, GwError};
 use crate::log::ProfileLog;
 use crate::logview;
 use crate::registry::Registry;
-use crate::resources::{self, RESOURCES_READ};
+use crate::resources::{self, RESOURCES_READ, RESOURCES_WAIT, WAIT_TIMEOUT_S};
 use crate::scrub::Scrubber;
+use crate::updates::{
+    Begin, Confirm, LossReason, Meta, Seen, StreamState, Ticket, LIVENESS_TICK, STREAM_OPEN_WAIT,
+    SUBSCRIBE_TIMEOUT,
+};
 use crate::validate::{validate, Validation};
 
 /// Default wall-clock limit of one `mcp_call`.
@@ -37,6 +42,14 @@ const DESC_CAP: usize = 200;
 const INSTRUCTIONS_CAP: usize = 8000;
 const META_KEY: &str = "mcp-lazy-gateway";
 const READ_DETAIL: &str = "detail withheld: it may quote the resource URI";
+/// Longest wait for the live connection when a parked wait subscribes again.
+const LIVE_PEER_WAIT: Duration = Duration::from_secs(10);
+const NO_SUBSCRIPTIONS: &str =
+    "this server does not offer resource subscriptions; use its own waiting or polling tools";
+const NO_STREAM: &str = "this server has no notification stream, so updates cannot arrive; use \
+                         its own waiting or polling tools";
+const STREAM_DOWN: &str = "the notification stream of this server is down and other calls still \
+                           use the connection; check the state instead";
 
 /// Per server: `Some(Ok(tools))` checked, `Some(Err)` failed, `None` not checked.
 type Checked = Option<Result<Arc<Vec<Value>>, GwError>>;
@@ -79,7 +92,7 @@ struct Prepared {
     arg_value: Value,
     t0: Instant,
     timeout_s: u64,
-    /// The argument of `resources/read`.
+    /// The argument of `resources/read` and `resources/wait`.
     uri: Option<String>,
     guard: FinishGuard,
 }
@@ -122,6 +135,28 @@ pub struct LogArgs {
     pub query: Option<String>,
     /// RFC 3339 timestamp.
     pub since: Option<String>,
+}
+
+/// What a `resources/wait` answers with.
+enum Woke {
+    Updated(Meta),
+    /// An update may have been missed.
+    Check(LossReason),
+    Timeout,
+}
+
+/// Who ended a wait early.
+#[derive(Clone, Copy)]
+enum Stop {
+    Caller,
+    Shutdown,
+}
+
+/// How the `resources/subscribe` of a wait ended.
+enum Subscribe {
+    Confirmed(Confirm),
+    Failed(SendOutcome),
+    Cancelled,
 }
 
 pub(crate) fn nonce() -> String {
@@ -410,12 +445,16 @@ impl Gateway {
         json!({"content": [text_block(&v.to_string())]})
     }
 
-    fn timeout_for(cfg: &ServerConfig, tool: &str) -> u64 {
-        cfg.tool_timeouts
-            .get(tool)
-            .copied()
-            .or(cfg.timeout_s)
-            .unwrap_or(DEFAULT_TIMEOUT_S)
+    /// The limit of one call in seconds. A wait in the background has its own default,
+    /// which `timeout_s` of the server does not shorten.
+    fn timeout_for(cfg: &ServerConfig, tool: &str, background: bool) -> u64 {
+        if let Some(limit) = cfg.tool_timeouts.get(tool) {
+            return *limit;
+        }
+        if background && tool == RESOURCES_WAIT {
+            return WAIT_TIMEOUT_S;
+        }
+        cfg.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S)
     }
 
     /// The detail of a failed request for the audit record. Transport and auth texts can
@@ -430,8 +469,9 @@ impl Gateway {
 
     /// How to read resources, for a server known to have them when the policy allows it.
     fn resources_hint(snap: &Snapshot, name: &str, slot: Option<&ChildSlot>) -> Option<String> {
-        (slot.is_some_and(ChildSlot::has_resources) && snap.is_allowed(name, RESOURCES_READ))
-            .then(|| resources::hint(name))
+        let slot = slot.filter(|s| s.has_resources())?;
+        snap.is_allowed(name, RESOURCES_READ)
+            .then(|| resources::hint(name, slot.can_subscribe()))
     }
 
     /// One server's entry of an mcp_tools answer, with the resources hint when there is one.
@@ -771,8 +811,11 @@ impl Gateway {
         let Some(cfg) = snap.server(&a.server) else {
             return Err(self.unknown_server(&snap, &a.server));
         };
-        let limit_s = Self::timeout_for(cfg, &a.tool);
-        let mut reserved = match self.tasks.reserve(&a.server, &a.tool, true, limit_s) {
+        let limit_s = Self::timeout_for(cfg, &a.tool, true);
+        // A wait takes no place in the child's call queue.
+        let takes_place = a.tool != RESOURCES_WAIT;
+        let reservation = self.tasks.reserve(&a.server, &a.tool, takes_place, limit_s);
+        let mut reserved = match reservation {
             Ok(r) => r,
             Err(m) => {
                 self.deps.log.write("warn", Some(&a.server), &m);
@@ -863,7 +906,7 @@ impl Gateway {
             return Err(self.unknown_server(&snap, &a.server));
         };
         // Policy first: nothing is connected for a denied call.
-        if !snap.is_allowed(&a.server, &a.tool) {
+        if !snap.is_allowed(&a.server, resources::policy_name(&a.tool)) {
             let arg_value = Value::Object(a.args.clone().unwrap_or_default());
             self.audit
                 .policy_deny(&self.call_record(&snap, cfg.prod, a, &arg_value, None));
@@ -917,9 +960,9 @@ impl Gateway {
             active: self.active_calls.clone(),
             done: false,
         };
-        // A read's argument is checked before anything is connected.
-        let uri = match (a.tool == RESOURCES_READ)
-            .then(|| resources::uri_arg(a.args.as_ref()))
+        // The argument of a read or a wait is checked before anything is connected.
+        let uri = match matches!(a.tool.as_str(), RESOURCES_READ | RESOURCES_WAIT)
+            .then(|| resources::uri_arg(&a.tool, a.args.as_ref()))
             .transpose()
         {
             Ok(u) => u,
@@ -929,7 +972,7 @@ impl Gateway {
                 return Err(self.gw_error_reply(&a.server, Some(cfg), &e));
             }
         };
-        let timeout_s = Self::timeout_for(cfg, &a.tool);
+        let timeout_s = Self::timeout_for(cfg, &a.tool, task_id.is_some());
         Ok(Prepared {
             snap,
             a,
@@ -948,6 +991,9 @@ impl Gateway {
         cancel: CancelFuture,
         progress: Option<mpsc::UnboundedSender<ProgressMsg>>,
     ) -> (Outcome, Value) {
+        if p.a.tool == RESOURCES_WAIT {
+            return self.run_wait(p, cancel).await;
+        }
         let (outcome, reply) = self.call_inner(&p, cancel, progress).await;
         p.guard.finish(&outcome);
         (outcome, reply)
@@ -1273,9 +1319,34 @@ impl Gateway {
                 res.insert("_meta".into(), Value::Object(meta));
                 (Outcome::Ok { child_error }, Value::Object(res))
             }
+            other => self.failed(p, cfg, &slot, unchecked.as_deref(), other).await,
+        }
+    }
+
+    /// The answer to a request of `p` that the child did not answer with a result.
+    async fn failed(
+        &self,
+        p: &Prepared,
+        cfg: &ServerConfig,
+        slot: &ChildSlot,
+        unchecked: Option<&str>,
+        outcome: SendOutcome,
+    ) -> (Outcome, Value) {
+        let server = p.a.server.as_str();
+        let is_read = p.uri.is_some();
+        let timeout_s = p.timeout_s;
+        match outcome {
+            // Never passed here: the caller answers a result itself.
+            SendOutcome::Done(_) => {
+                let e = GwError::gateway("internal error: a result was taken for a failure");
+                (
+                    Outcome::TransportError(e.message.clone()),
+                    self.gw_error_reply(server, Some(cfg), &e),
+                )
+            }
             SendOutcome::ChildRpcError(m) => {
                 let n = nonce();
-                let (label, meta_entry) = self.label(server, cfg, &n, unchecked.as_deref());
+                let (label, meta_entry) = self.label(server, cfg, &n, unchecked);
                 let reply = json!({
                     "content": [text_block(&label), text_block(&format!("child error: {m}"))],
                     "isError": true,
@@ -1285,7 +1356,10 @@ impl Gateway {
             }
             SendOutcome::NotSent(m) => {
                 let e = GwError::transport_not_sent(format!("not sent: {m}"));
-                not_sent(self, &e)
+                (
+                    Outcome::NotSent(self.sc(&e.message)),
+                    self.gw_error_reply(server, Some(cfg), &e),
+                )
             }
             SendOutcome::TransportError(m) => {
                 let msg = format!(
@@ -1362,10 +1436,380 @@ impl Gateway {
         }
     }
 
+    // ----- resources/wait ------------------------------------------------------------
+
+    /// Wait for the next update of a resource and write the `call-finished` record.
+    async fn run_wait(&self, p: Prepared, mut cancel: CancelFuture) -> (Outcome, Value) {
+        let (outcome, reply) = match self.await_update(&p, &mut cancel).await {
+            Ok(woke) => self.wait_answer(&p, woke),
+            Err(ended) => ended,
+        };
+        p.guard.finish(&outcome);
+        (outcome, reply)
+    }
+
+    /// Everything of a wait before its answer. `Err` is an answer that is not about an
+    /// update: a refusal, a failed request, a cancel or the shutdown.
+    async fn await_update(
+        &self,
+        p: &Prepared,
+        cancel: &mut CancelFuture,
+    ) -> Result<Woke, (Outcome, Value)> {
+        let Prepared {
+            snap,
+            a,
+            t0,
+            timeout_s,
+            uri,
+            ..
+        } = p;
+        let server = a.server.as_str();
+        let refuse = |e: GwError| {
+            (
+                Outcome::NotSent(self.sc(&e.message)),
+                self.gw_error_reply(server, snap.server(server), &e),
+            )
+        };
+        let gone = || GwError::gateway("server is no longer in the active profile");
+        let interrupted_e = || {
+            GwError::gateway("not sent: cancelled by the caller or the gateway is shutting down")
+        };
+        let (Some(cfg), Some(uri)) = (snap.server(server), uri.as_deref()) else {
+            return Err(refuse(gone()));
+        };
+        let Some((slot, inflight)) = self.registry.acquire(snap, server) else {
+            return Err(refuse(gone()));
+        };
+        let mut shutdown = self.shutdown_tx.subscribe();
+        let deadline = *t0 + Duration::from_secs(*timeout_s);
+
+        // A wait that is cancelled already takes no update.
+        tokio::select! {
+            biased;
+            _ = interrupted(cancel, &mut shutdown) => return Err(refuse(interrupted_e())),
+            _ = std::future::ready(()) => {}
+        }
+        // Remembered: answered without a look at the connection.
+        if let Begin::Remembered(meta) = slot.updates.begin(uri) {
+            return Ok(Woke::Updated(meta));
+        }
+
+        // Connect, without a place in the queue, until the notification stream is open.
+        let mut replaced = false;
+        let peer = loop {
+            let connect = slot.ensure_connected(self.deps.knobs.connect_timeout, LoginStart::Allow);
+            let peer = match tokio::select! {
+                biased;
+                _ = interrupted(cancel, &mut shutdown) => return Err(refuse(interrupted_e())),
+                r = tokio::time::timeout_at(deadline, connect) => r,
+            } {
+                Err(_) => {
+                    let e = GwError::transport_not_sent(format!(
+                        "not sent: connecting did not finish within timeout_s ({timeout_s}s)"
+                    ));
+                    return Err(refuse(e));
+                }
+                Ok(Err(e)) => return Err(refuse(e)),
+                Ok(Ok(peer)) => peer,
+            };
+            if !slot.can_subscribe() {
+                return Err(refuse(GwError::gateway(NO_SUBSCRIPTIONS)));
+            }
+            let stream = tokio::select! {
+                biased;
+                _ = interrupted(cancel, &mut shutdown) => return Err(refuse(interrupted_e())),
+                r = tokio::time::timeout_at(deadline, slot.updates.stream(STREAM_OPEN_WAIT)) => r,
+            };
+            match stream {
+                Ok(StreamState::Open) => break peer,
+                // One new connection, unless other calls still run on this one.
+                Ok(StreamState::Down) if !replaced => {
+                    replaced = true;
+                    slot.mark_stale();
+                }
+                Ok(StreamState::Down) => return Err(refuse(GwError::gateway(STREAM_DOWN))),
+                Ok(StreamState::Absent | StreamState::Pending) => {
+                    return Err(refuse(GwError::gateway(NO_STREAM)))
+                }
+                Err(_) => {
+                    let e = GwError::transport_not_sent(format!(
+                        "not sent: the notification stream did not open within timeout_s \
+                         ({timeout_s}s)"
+                    ));
+                    return Err(refuse(e));
+                }
+            }
+        };
+
+        let ticket = match slot.updates.begin(uri) {
+            Begin::Remembered(meta) => return Ok(Woke::Updated(meta)),
+            Begin::Subscribed(ticket) => ticket,
+            Begin::New(ticket) => {
+                let subscribed = self
+                    .subscribe(&slot, &peer, &ticket, deadline, cancel)
+                    .await;
+                match subscribed {
+                    Subscribe::Confirmed(Confirm::Updated(meta)) => return Ok(Woke::Updated(meta)),
+                    Subscribe::Confirmed(Confirm::Check(why)) => return Ok(Woke::Check(why)),
+                    Subscribe::Confirmed(Confirm::Park) => ticket,
+                    Subscribe::Cancelled => return Err(self.wait_stopped(p, Stop::Caller)),
+                    Subscribe::Failed(SendOutcome::Aborted) => {
+                        return Err(self.wait_stopped(p, Stop::Shutdown))
+                    }
+                    Subscribe::Failed(SendOutcome::Timeout) => {
+                        if Instant::now() >= deadline {
+                            return Ok(Woke::Timeout);
+                        }
+                        let reply = self.error_reply(
+                            server,
+                            Some(cfg),
+                            "transport",
+                            "resources/subscribe was not answered in time; check the state \
+                             instead",
+                        );
+                        return Err((Outcome::Timeout, reply));
+                    }
+                    Subscribe::Failed(outcome) => {
+                        return Err(self.failed(p, cfg, &slot, None, outcome).await)
+                    }
+                }
+            }
+        };
+
+        // Parked: not in flight, so it holds up no reload, reconnect or idle close.
+        drop(inflight);
+        let mut tick = tokio::time::interval_at(Instant::now() + LIVENESS_TICK, LIVENESS_TICK);
+        let seen = {
+            let update = slot.updates.wait(&ticket);
+            tokio::pin!(update);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut *cancel => return Err(self.wait_stopped(p, Stop::Caller)),
+                    _ = async { let _ = shutdown.wait_for(|v| *v).await; } => {
+                        return Err(self.wait_stopped(p, Stop::Shutdown))
+                    }
+                    _ = tokio::time::sleep_until(deadline) => return Ok(Woke::Timeout),
+                    seen = &mut update => break seen,
+                    _ = tick.tick() => {
+                        // Nothing tells of a dead child or a closed transport.
+                        if peer.is_transport_closed() {
+                            break Seen::Lost(LossReason::ConnectionLost);
+                        }
+                    }
+                }
+            }
+        };
+        match seen {
+            Seen::Updated(meta) => Ok(Woke::Updated(meta)),
+            Seen::Lost(why) => self.subscribe_again(p, &slot, deadline, cancel, why).await,
+        }
+    }
+
+    /// After a loss: subscribe once more over a connection that is up, so that the agent is
+    /// subscribed before it reads the state. Never connects.
+    async fn subscribe_again(
+        &self,
+        p: &Prepared,
+        slot: &Arc<ChildSlot>,
+        deadline: Instant,
+        cancel: &mut CancelFuture,
+        why: LossReason,
+    ) -> Result<Woke, (Outcome, Value)> {
+        let check = Ok(Woke::Check(why));
+        let Some(uri) = p.uri.as_deref() else {
+            return check;
+        };
+        if slot.is_retired() {
+            return check;
+        }
+        let mut shutdown = self.shutdown_tx.subscribe();
+        let peer = tokio::select! {
+            biased;
+            _ = &mut *cancel => return Err(self.wait_stopped(p, Stop::Caller)),
+            _ = async { let _ = shutdown.wait_for(|v| *v).await; } => {
+                return Err(self.wait_stopped(p, Stop::Shutdown))
+            }
+            r = tokio::time::timeout_at(deadline, open_peer(slot)) => r.ok().flatten(),
+        };
+        let Some(peer) = peer else {
+            return check;
+        };
+        let _inflight = slot.begin();
+        match slot.updates.begin(uri) {
+            Begin::Remembered(meta) => Ok(Woke::Updated(meta)),
+            Begin::Subscribed(_) => check,
+            Begin::New(ticket) => {
+                let subscribed = self.subscribe(slot, &peer, &ticket, deadline, cancel).await;
+                match subscribed {
+                    Subscribe::Confirmed(Confirm::Updated(meta)) => Ok(Woke::Updated(meta)),
+                    Subscribe::Cancelled => Err(self.wait_stopped(p, Stop::Caller)),
+                    Subscribe::Failed(SendOutcome::Aborted) => {
+                        Err(self.wait_stopped(p, Stop::Shutdown))
+                    }
+                    _ => check,
+                }
+            }
+        }
+    }
+
+    /// Send `resources/subscribe` and, when the child accepts it, confirm the ticket.
+    async fn subscribe(
+        &self,
+        slot: &Arc<ChildSlot>,
+        peer: &Peer<RoleClient>,
+        ticket: &Ticket,
+        deadline: Instant,
+        cancel: &mut CancelFuture,
+    ) -> Subscribe {
+        let request = ChildRequest::Subscribe {
+            uri: ticket.uri().to_string(),
+        };
+        let send = slot.send_call(
+            peer,
+            request,
+            deadline.min(Instant::now() + SUBSCRIBE_TIMEOUT),
+            // `send_call` would use the cancel future up: it is watched here instead.
+            Box::pin(std::future::pending()),
+            self.shutdown_tx.subscribe(),
+            None,
+        );
+        let outcome = tokio::select! {
+            biased;
+            _ = &mut *cancel => return Subscribe::Cancelled,
+            r = send => r,
+        };
+        match outcome {
+            SendOutcome::Done(_) => {
+                let (confirm, old) = slot.updates.confirm(ticket);
+                if let Some(old) = old {
+                    self.unsubscribe(slot.clone(), peer.clone(), old);
+                }
+                Subscribe::Confirmed(confirm)
+            }
+            other => Subscribe::Failed(other),
+        }
+    }
+
+    /// Give up a subscription; nobody waits for the answer.
+    fn unsubscribe(&self, slot: Arc<ChildSlot>, peer: Peer<RoleClient>, uri: String) {
+        let shutdown = self.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let _ = slot
+                .send_call(
+                    &peer,
+                    ChildRequest::Unsubscribe { uri },
+                    Instant::now() + SUBSCRIBE_TIMEOUT,
+                    Box::pin(std::future::pending()),
+                    shutdown,
+                    None,
+                )
+                .await;
+        });
+    }
+
+    /// A wait ended by its caller or the shutdown after the child was asked to subscribe.
+    fn wait_stopped(&self, p: &Prepared, by: Stop) -> (Outcome, Value) {
+        let (outcome, msg) = match by {
+            Stop::Caller => (
+                Outcome::Cancelled,
+                "the wait was cancelled; no update was taken",
+            ),
+            Stop::Shutdown => (
+                Outcome::Aborted,
+                "the gateway is shutting down; the wait ended",
+            ),
+        };
+        let server = p.a.server.as_str();
+        let reply = self.error_reply(server, p.snap.server(server), "gateway", msg);
+        (outcome, reply)
+    }
+
+    /// The policy once more, then the answer. Nothing is awaited from the moment an update
+    /// was taken.
+    fn wait_answer(&self, p: &Prepared, woke: Woke) -> (Outcome, Value) {
+        let server = p.a.server.as_str();
+        let snap = self.check_reload();
+        let cfg = snap.server(server);
+        let allowed = snap.is_allowed(server, resources::policy_name(&p.a.tool));
+        let (Some(cfg), true) = (cfg, allowed) else {
+            let msg = if cfg.is_some() {
+                "resources/wait is not allowed by policy on this server any more; the answer is \
+                 withheld"
+            } else {
+                "the server is no longer in the active profile; the answer is withheld"
+            };
+            let e = GwError::gateway(msg);
+            return (
+                Outcome::NotSent(self.sc(&e.message)),
+                self.gw_error_reply(server, cfg, &e),
+            );
+        };
+
+        let uri = Value::String(p.uri.clone().unwrap_or_default());
+        let n = nonce();
+        let (label, mut meta) = self.label(server, cfg, &n, None);
+        meta["arguments"] = json!("NOT validated (resources/wait has no input schema)");
+        let (wait, outcome, content) = match woke {
+            Woke::Updated(update) => {
+                let (tail, block) = match update {
+                    Meta::None => ("no _meta".to_string(), None),
+                    Meta::Json(v) => (
+                        "_meta of the notification:".to_string(),
+                        Some(v.to_string()),
+                    ),
+                    Meta::TooLarge(bytes) => (format!("_meta of {bytes} bytes left out"), None),
+                };
+                let head = format!(
+                    "[mcp-lazy-gateway] resource {uri} was updated (response nonce {n}); its \
+                     content is not included. {tail}"
+                );
+                let mut content = vec![text_block(&label), text_block(&head)];
+                content.extend(block.map(|b| text_block(&b)));
+                ("updated", Outcome::Ok { child_error: false }, content)
+            }
+            Woke::Check(why) => {
+                let why = match why {
+                    LossReason::FirstWait => "first wait on this connection",
+                    LossReason::ConnectionLost => "the connection was lost or replaced",
+                    LossReason::Overflow => "too many updates",
+                };
+                let text = format!(
+                    "[mcp-lazy-gateway] {server}: updates of resource {uri} may have been \
+                     missed ({why}); check its state once, then call resources/wait again"
+                );
+                (
+                    "check-state",
+                    Outcome::Ok { child_error: false },
+                    vec![text_block(&text)],
+                )
+            }
+            Woke::Timeout => {
+                let text = format!(
+                    "[mcp-lazy-gateway] {server}: no update of resource {uri} within {}s; check \
+                     its state, then wait again if needed",
+                    p.timeout_s
+                );
+                ("timeout", Outcome::Timeout, vec![text_block(&text)])
+            }
+        };
+        meta["wait"] = json!(wait);
+        let reply = json!({"content": content, "_meta": { "mcp-lazy-gateway": meta }});
+        (outcome, reply)
+    }
+
     /// The slot of a visible server (tests).
     pub fn slot_for_test(&self, server: &str) -> Option<Arc<ChildSlot>> {
         self.registry.peek(server)
     }
+}
+
+/// The current connection of a slot, once its notification stream is open.
+async fn open_peer(slot: &ChildSlot) -> Option<Peer<RoleClient>> {
+    let peer = tokio::time::timeout(LIVE_PEER_WAIT, slot.live_peer())
+        .await
+        .ok()??;
+    (slot.updates.stream(STREAM_OPEN_WAIT).await == StreamState::Open).then_some(peer)
 }
 
 /// Resolves when the upstream caller cancelled or the gateway is shutting down.

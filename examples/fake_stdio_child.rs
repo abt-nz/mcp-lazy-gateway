@@ -35,6 +35,13 @@ fn tool_defs(late: bool) -> Vec<Value> {
                       "inputSchema": {"type": "object", "required": ["a"],
                                       "properties": {"a": {"$ref": "https://example.com/a.json"}}}}));
     }
+    if std::env::var_os("FAKE_SUBSCRIBE").is_some() {
+        v.push(
+            json!({"name": "touch", "description": "Sends an update of a resource",
+                      "inputSchema": {"type": "object", "required": ["uri"],
+                                      "properties": {"uri": {"type": "string"}, "meta": {"type": "object"}}}}),
+        );
+    }
     if late {
         v.push(json!({"name": "late", "description": "Appears after bump",
                       "inputSchema": {"type": "object"}}));
@@ -79,6 +86,9 @@ fn main() {
                 if std::env::var_os("FAKE_RESOURCES").is_some() {
                     capabilities["resources"] = json!({});
                 }
+                if std::env::var_os("FAKE_SUBSCRIBE").is_some() {
+                    capabilities["resources"] = json!({"subscribe": true});
+                }
                 reply(json!({
                     "protocolVersion": pv,
                     "capabilities": capabilities,
@@ -87,6 +97,14 @@ fn main() {
                 }));
             }
             "ping" => reply(json!({})),
+            "resources/subscribe" if std::env::var_os("FAKE_SUBSCRIBE").is_some() => {
+                // The URI is not printed: the gateway logs this line.
+                eprintln!("fake-stderr: resources/subscribe received");
+                reply(json!({}));
+            }
+            "resources/unsubscribe" if std::env::var_os("FAKE_SUBSCRIBE").is_some() => {
+                reply(json!({}));
+            }
             "resources/read" if std::env::var_os("FAKE_RESOURCES").is_some() => {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
                 let item = match uri {
@@ -164,6 +182,15 @@ fn main() {
                         reply(json!({"content": [{"type": "text", "text": "progress done"}]}));
                     }
                     "die" => std::process::exit(1),
+                    "touch" => {
+                        let mut update = json!({"uri": args.get("uri").cloned()});
+                        if let Some(meta) = args.get("meta") {
+                            update["_meta"] = meta.clone();
+                        }
+                        send(&json!({"jsonrpc": "2.0",
+                            "method": "notifications/resources/updated", "params": update}));
+                        reply(json!({"content": [{"type": "text", "text": "touched"}]}));
+                    }
                     "badschema" | "refschema" => reply(json!({
                         "content": [{"type": "text", "text": format!("ran:{name}")}]
                     })),
