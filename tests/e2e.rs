@@ -67,7 +67,7 @@ async fn four_tools_mcp_log_stub_and_end_to_end_call() {
     assert!(v["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("untrusted output of server \"local\""));
+        .starts_with("[mcp-lazy-gateway] local"));
     assert!(v["content"][1]["text"]
         .as_str()
         .unwrap()

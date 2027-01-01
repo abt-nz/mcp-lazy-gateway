@@ -124,7 +124,7 @@ async fn policy_deny_happens_before_any_connect() {
     let r = h.call("web", "danger", json!({})).await;
     assert!(is_error(&r));
     let t = text_of(&r);
-    assert!(t.contains("web") && t.contains("Example HTTP child"), "{t}");
+    assert!(t.contains("server: web"), "{t}");
     assert_eq!(fake.state.inits.load(Ordering::SeqCst), 0);
     assert!(h
         .audit
@@ -143,7 +143,7 @@ async fn label_comes_first_and_child_results_are_unmodified() {
     let r = h.call("local", "fail", json!({})).await;
     assert_eq!(r["isError"], true);
     let label = r["content"][0]["text"].as_str().unwrap();
-    assert!(label.contains("local") && label.contains("Example stdio child"));
+    assert!(label.starts_with("[mcp-lazy-gateway] local"), "{label}");
     assert!(label.contains("PROD"));
     assert!(label.contains("untrusted"));
     let nonce = r["_meta"]["mcp-lazy-gateway"]["nonce"].as_str().unwrap();

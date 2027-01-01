@@ -654,6 +654,11 @@ impl ChildSlot {
         self.tools.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Drop the tool cache: it must not be answered from as current any more.
+    pub fn forget_tools(&self) {
+        self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
     pub fn failures(&self) -> u32 {
         self.breaker
             .lock()
@@ -1136,12 +1141,15 @@ impl ChildSlot {
         deadline: Instant,
         login: LoginStart,
     ) -> Result<Arc<Vec<Value>>, GwError> {
-        // Clear the flag first (a list_changed arriving during the fetch keeps it set),
-        // but only a successful fetch may leave it cleared.
-        let was_dirty = self.tools_dirty.swap(false, Ordering::SeqCst);
+        // Clear the flag first (a list_changed arriving during the fetch keeps it set).
+        // An invalidated list is dropped at once, and a failed fetch drops the list too:
+        // an old one is never current again.
+        if self.tools_dirty.swap(false, Ordering::SeqCst) {
+            self.forget_tools();
+        }
         let r = self.fetch_tools_inner(peer, deadline, login).await;
-        if r.is_err() && was_dirty {
-            self.tools_dirty.store(true, Ordering::SeqCst);
+        if r.is_err() {
+            self.forget_tools();
         }
         r
     }
@@ -1249,15 +1257,47 @@ impl ChildSlot {
             match tokio::time::timeout_at(deadline, self.ensure_connected(connect_timeout, login))
                 .await
             {
-                Err(_) => {
-                    return Err(GwError::transport_not_sent(format!(
-                        "connect timed out after {}s",
-                        connect_timeout.as_secs()
-                    )))
-                }
-                Ok(r) => r?,
+                Err(_) => Err(GwError::transport_not_sent(format!(
+                    "connect timed out after {}s",
+                    connect_timeout.as_secs()
+                ))),
+                Ok(r) => r,
             };
-        self.fetch_tools(&peer, deadline, login).await
+        match peer {
+            Ok(peer) => self.fetch_tools(&peer, deadline, login).await,
+            Err(e) => {
+                self.forget_tools();
+                Err(e)
+            }
+        }
+    }
+
+    /// The peer of the current connection if it is usable; never connects.
+    async fn live_peer(&self) -> Option<Peer<RoleClient>> {
+        let guard = self.conn.lock().await;
+        let c = guard.as_ref()?;
+        (!c.peer.is_transport_closed() && !self.stdio_dead.load(Ordering::SeqCst))
+            .then(|| c.peer.clone())
+    }
+
+    /// Fetch the tool list again on the live connection; `None` when there is none (also
+    /// while one is only being set up). Never connects and never starts a login.
+    pub async fn reread_tools(
+        &self,
+        timeout: Duration,
+    ) -> Option<Result<Arc<Vec<Value>>, GwError>> {
+        let deadline = Instant::now() + timeout;
+        let peer = tokio::time::timeout_at(deadline, self.live_peer())
+            .await
+            .ok()??;
+        if let Err(e) = self.oauth_pre(LoginStart::ReportOnly).await {
+            self.forget_tools();
+            return Some(Err(e));
+        }
+        Some(
+            self.fetch_tools(&peer, deadline, LoginStart::ReportOnly)
+                .await,
+        )
     }
 
     // ----- tools/call, resources/read ------------------------------------------------

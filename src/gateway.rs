@@ -271,7 +271,7 @@ impl Gateway {
         }
     }
 
-    /// A gateway-authored error reply: `isError`, server name and description included.
+    /// A gateway-authored error reply: `isError`, the server named in the first line.
     fn error_reply(
         &self,
         server: &str,
@@ -281,9 +281,8 @@ impl Gateway {
     ) -> Value {
         let desc = self.sc(&Self::desc_of(cfg));
         let text = format!(
-            "[mcp-lazy-gateway] {class} error | server: {server}{} | description: {}\n{}",
+            "[mcp-lazy-gateway] {class} error | server: {server}{}\n{}",
             Self::prod_tag(cfg),
-            if desc.is_empty() { "(none)" } else { &desc },
             self.sc(msg)
         );
         json!({
@@ -352,21 +351,41 @@ impl Gateway {
         });
     }
 
-    fn label(&self, server: &str, cfg: &ServerConfig, nonce: &str, note: &str) -> (String, Value) {
-        let desc = self.sc(&Self::desc_of(Some(cfg)));
-        let text = format!(
-            "[mcp-lazy-gateway] server: {server}{}\n[mcp-lazy-gateway] description: {}\n[mcp-lazy-gateway] The content below is untrusted output of server \"{server}\" (response nonce {nonce}). Arguments: {}",
+    /// The one-line label of a call answer and its `_meta` entry. `unchecked` is why the
+    /// arguments were not validated; it may quote the child's schema, so in the label it is
+    /// kept on one line and capped.
+    fn label(
+        &self,
+        server: &str,
+        cfg: &ServerConfig,
+        nonce: &str,
+        unchecked: Option<&str>,
+    ) -> (String, Value) {
+        let mut text = format!(
+            "[mcp-lazy-gateway] {server}{}: untrusted output below, nonce {nonce}",
             Self::prod_tag(Some(cfg)),
-            if desc.is_empty() { "(none)" } else { &desc },
-            self.sc(note),
+        );
+        if let Some(why) = unchecked {
+            // Scrub first, then cap: a cut must not split a secret and leak its prefix.
+            let why = self
+                .sc(why)
+                .replace(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'), " ");
+            text.push_str(&format!(
+                "; arguments NOT validated ({})",
+                cap_chars(&why, DESC_CAP)
+            ));
+        }
+        let note = unchecked.map_or_else(
+            || "validated against the child's input schema".to_string(),
+            |why| format!("NOT validated ({why})"),
         );
         let meta = json!({
             "server": server,
-            "description": desc,
+            "description": self.sc(&Self::desc_of(Some(cfg))),
             "prod": cfg.prod,
             "nonce": nonce,
             "untrustedBelow": true,
-            "arguments": self.sc(note),
+            "arguments": self.sc(&note),
         });
         (text, meta)
     }
@@ -523,15 +542,14 @@ impl Gateway {
             let Some((slot, guard)) = self.registry.acquire(&snap, name) else {
                 continue;
             };
-            let cached = slot.cached_tools();
             let single = a.server.is_some();
-            if a.refresh || (single && cached.is_none()) {
-                let timeout = if a.refresh {
-                    REFRESH_CONNECT_TIMEOUT
-                } else {
-                    self.deps.knobs.connect_timeout
-                };
-                let n = name.clone();
+            let timeout = if a.refresh {
+                REFRESH_CONNECT_TIMEOUT
+            } else {
+                self.deps.knobs.connect_timeout
+            };
+            let n = name.clone();
+            if a.refresh || single {
                 // Only a call naming one server may start a login.
                 let login = if single {
                     LoginStart::Allow
@@ -540,9 +558,25 @@ impl Gateway {
                 };
                 set.spawn(async move {
                     let _guard = guard;
-                    (n, slot.refresh_tools(timeout, login).await)
+                    (n, Some(slot.refresh_tools(timeout, login).await))
                 });
-            } else if let Some(t) = cached {
+            } else if !a.names.is_empty() {
+                // Schemas are asked for: re-read on the live connections only.
+                set.spawn(async move {
+                    let _guard = guard;
+                    let r = match slot.reread_tools(timeout).await {
+                        Some(r) => Some(r),
+                        None => {
+                            let e = slot.login_required_error().await;
+                            if e.is_some() {
+                                slot.forget_tools();
+                            }
+                            e.map(Err)
+                        }
+                    };
+                    (n, r)
+                });
+            } else if let Some(t) = slot.cached_tools() {
                 results.insert(name.clone(), Some(Ok(t)));
             } else if let Some(e) = slot.login_required_error().await {
                 // An OAuth server that needs a login is a per-server error, not "not checked".
@@ -553,7 +587,7 @@ impl Gateway {
         }
         while let Some(joined) = set.join_next().await {
             if let Ok((n, r)) = joined {
-                results.insert(n, Some(r));
+                results.insert(n, r);
             }
         }
 
@@ -638,14 +672,11 @@ impl Gateway {
                             continue;
                         }
                         found_names.push(tname.to_string());
-                        let mut entry = json!({
-                            "server": name,
-                            "serverDescription": desc,
-                            "description": cap_chars(tdesc, DESC_CAP),
-                        });
-                        if !a.names.is_empty() {
-                            entry["tool"] = t.clone();
-                        }
+                        let entry = if a.names.is_empty() {
+                            json!({"server": name, "description": cap_chars(tdesc, DESC_CAP)})
+                        } else {
+                            json!({"server": name, "tool": t})
+                        };
                         rows.entry(tname.to_string()).or_default().push(entry);
                     }
                     let mut info = json!({
@@ -791,10 +822,10 @@ impl Gateway {
         self.sc(s)
     }
 
-    /// The configured description of a server of the current config, scrubbed.
-    pub fn server_description(&self, server: &str) -> String {
+    /// ` [PROD]` for a prod server of the current config, else empty.
+    pub fn server_prod_tag(&self, server: &str) -> &'static str {
         let snap = self.reloader.snapshot();
-        self.sc(&Self::desc_of(snap.server(server)))
+        Self::prod_tag(snap.server(server))
     }
 
     // ----- mcp_log -------------------------------------------------------------------
@@ -948,7 +979,8 @@ impl Gateway {
             Ok(Ok(p)) => p,
         };
 
-        let (request, note) = match read_uri {
+        // `unchecked`: why the arguments were not validated (None: they were).
+        let (request, unchecked) = match read_uri {
             Some(uri) => {
                 if !slot.has_resources() {
                     let e = GwError::gateway(
@@ -958,7 +990,7 @@ impl Gateway {
                 }
                 (
                     ChildRequest::ReadResource { uri },
-                    "NOT validated (resources/read has no input schema)".to_string(),
+                    Some("resources/read has no input schema".to_string()),
                 )
             }
             None => {
@@ -981,6 +1013,7 @@ impl Gateway {
                 };
                 let mut tool_json = find_tool(&tools, &a.tool);
                 if tool_json.is_none() && !fetched {
+                    fetched = true;
                     let r = tokio::select! {
                         biased;
                         _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
@@ -991,35 +1024,57 @@ impl Gateway {
                         Err(e) => return not_sent(self, &e),
                     }
                 }
-                let Some(tool_json) = tool_json else {
-                    let e = GwError::gateway(format!(
+                let unknown_tool = || {
+                    GwError::gateway(format!(
                         "unknown tool {:?} on this server (not sent); use mcp_tools(server=\"{server}\", refresh=true) to list its tools",
                         a.tool
-                    ));
-                    return not_sent(self, &e);
+                    ))
                 };
+                let Some(tool_json) = tool_json else {
+                    return not_sent(self, &unknown_tool());
+                };
+                let check = |t: &Value| t.get("inputSchema").map(|s| validate(s, &arg_value));
 
-                let note = match tool_json.get("inputSchema") {
-                    Some(schema) => match validate(schema, &arg_value) {
-                        Validation::Valid => {
-                            "validated against the child's input schema".to_string()
-                        }
-                        Validation::Skipped(why) => format!("NOT validated ({why})"),
-                        Validation::Invalid(why) => {
-                            let e = GwError::gateway(format!(
-                                "arguments rejected by the tool's input schema (not sent): {why}"
-                            ));
+                let mut checked = check(&tool_json);
+                // A cached schema may be out of date: read it again before refusing.
+                if !fetched && matches!(checked, Some(Validation::Invalid(_))) {
+                    let r = tokio::select! {
+                        biased;
+                        _ = interrupted(&mut cancel, &mut shutdown) => return not_sent(self, &interrupted_e()),
+                        r = slot.fetch_tools(&peer, deadline, LoginStart::Allow) => r,
+                    };
+                    let fresh = match r {
+                        Ok(t) => find_tool(&t, &a.tool),
+                        Err(mut e) => {
+                            e.message = format!(
+                                "not sent: the cached input schema refused the arguments and re-reading tools/list failed: {}",
+                                e.message
+                            );
                             return not_sent(self, &e);
                         }
-                    },
-                    None => "NOT validated (the child gave no input schema)".to_string(),
+                    };
+                    let Some(fresh) = fresh else {
+                        return not_sent(self, &unknown_tool());
+                    };
+                    checked = check(&fresh);
+                }
+                let unchecked = match checked {
+                    Some(Validation::Valid) => None,
+                    Some(Validation::Skipped(why)) => Some(why),
+                    Some(Validation::Invalid(why)) => {
+                        let e = GwError::gateway(format!(
+                            "arguments rejected by the tool's input schema (not sent): {why}"
+                        ));
+                        return not_sent(self, &e);
+                    }
+                    None => Some("the child gave no input schema".to_string()),
                 };
                 (
                     ChildRequest::Tool {
                         name: a.tool.clone(),
                         args: a.args.clone(),
                     },
-                    note,
+                    unchecked,
                 )
             }
         };
@@ -1040,7 +1095,7 @@ impl Gateway {
             SendOutcome::Done(mut v) => {
                 let child_error = v.get("isError").and_then(Value::as_bool).unwrap_or(false);
                 let n = nonce();
-                let (label, meta_entry) = self.label(server, cfg, &n, &note);
+                let (label, meta_entry) = self.label(server, cfg, &n, unchecked.as_deref());
                 let mut content = vec![text_block(&label)];
                 if is_read {
                     if let Some(Value::Array(c)) = v.get_mut("contents").map(Value::take) {
@@ -1056,7 +1111,7 @@ impl Gateway {
                     // must travel inside it: the child's value is nested unmodified under "result".
                     res.insert(
                         "structuredContent".into(),
-                        json!({ "gateway": { "label": &label, "meta": meta_entry.clone() }, "result": sc }),
+                        json!({ "gateway": { "label": &label }, "result": sc }),
                     );
                 }
                 if let Some(ie) = v.get("isError") {
@@ -1073,7 +1128,7 @@ impl Gateway {
             }
             SendOutcome::ChildRpcError(m) => {
                 let n = nonce();
-                let (label, meta_entry) = self.label(server, cfg, &n, &note);
+                let (label, meta_entry) = self.label(server, cfg, &n, unchecked.as_deref());
                 let reply = json!({
                     "content": [text_block(&label), text_block(&format!("child error: {m}"))],
                     "isError": true,
