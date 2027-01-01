@@ -8,12 +8,12 @@
     "url": "https://github.com/abt-nz/mcp-lazy-gateway",
     "source": "github"
   },
-  "version": "0.6.0",
+  "version": "0.7.0",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "mcp-lazy-gateway",
-      "version": "0.6.0",
+      "version": "0.7.0",
       "transport": {
         "type": "stdio"
       }

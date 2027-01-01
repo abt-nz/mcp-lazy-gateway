@@ -12,7 +12,14 @@ Why: registering ten MCP servers directly puts hundreds of tool schemas into eve
 or not they are used. With the gateway the context footprint is constant (four short tool definitions), the
 model asks for tool lists and schemas when it needs them, and you decide per tool what it may run.
 
-Status: version 0.6. Linux and macOS only (Windows is not supported). MIT licensed.
+A long call need not stop the agent. With `background=true`, `mcp_call` runs it as an MCP task. This frees only a
+main interactive conversation: a subagent waits for the result, and `claude -p` gets the ordinary form. Results are
+kept in memory for one hour and are gone when the gateway ends. The tool name `resources/wait` answers at the next
+update of a child's resource, so the agent need not poll. See
+[the four tools](https://abt.nz/mcp-lazy-gateway/en/docs/tools/) for the limits and for the cases where an update
+can be missed.
+
+Status: version 0.7. Linux and macOS only (Windows is not supported). MIT licensed.
 
 **Documentation: <https://abt.nz/mcp-lazy-gateway/en/docs/>** (the full reference; this README is the short
 version). Project page: <https://abt.nz/mcp-lazy-gateway/en/>.
