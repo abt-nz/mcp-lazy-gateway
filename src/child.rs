@@ -24,9 +24,9 @@ use rmcp::model::{
     CallToolRequestParams, CancelledNotificationParam, ClientCapabilities, ClientConfig,
     ClientRequest, CreateMessageRequestParams, CreateMessageResult, ElicitRequestParams,
     ElicitResult, ErrorCode, Implementation, ListRootsResult, ListToolsRequest,
-    LoggingMessageNotificationParam, ProgressNotificationParam, ReadResourceRequestParams, Request,
-    ResourceUpdatedNotificationParam, ServerResult, SubscribeRequestParams,
-    UnsubscribeRequestParams,
+    LoggingMessageNotificationParam, NotificationMetaObject, ProgressNotificationParam,
+    ReadResourceRequestParams, Request, ResourceUpdatedNotificationParam, ServerResult,
+    SubscribeRequestParams, UnsubscribeRequestParams,
 };
 use rmcp::service::{
     NotificationContext, Peer, PeerRequestOptions, RequestContext, RoleClient, RunningService,
@@ -357,8 +357,10 @@ impl ClientHandler for ChildHandler {
         params: ResourceUpdatedNotificationParam,
         context: NotificationContext<RoleClient>,
     ) {
-        // rmcp moves the wire `_meta` of a notification out of its params into the context.
-        let meta = serde_json::to_value(&context.meta)
+        // rmcp 3.12.1 takes the wire `_meta` out of the params, and moves the extensions out of
+        // the notification before it fills `context.meta` from them: it stays in the extensions.
+        let carried = context.extensions.get::<NotificationMetaObject>();
+        let meta = serde_json::to_value(carried.unwrap_or(&context.meta))
             .ok()
             .filter(|m| m.as_object().is_some_and(|o| !o.is_empty()));
         self.updates.update(self.conn, &params.uri, meta);
