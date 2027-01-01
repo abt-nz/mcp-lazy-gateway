@@ -771,6 +771,73 @@ async fn the_subscription_above_the_cap_is_unsubscribed_at_the_child() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscribe_does_not_overtake_the_unsubscribe_of_its_uri() {
+    let fake = child().await;
+    fake.state
+        .unsubscribe_delay_ms
+        .store(1500, Ordering::SeqCst);
+    let h = harness(&web_config(&fake, json!({})));
+    for i in 0..=mcp_lazy_gateway::updates::MAX_SUBSCRIPTIONS {
+        wait(&h, "web", &format!("x://job/{i}")).await;
+    }
+    wait_until("the unsubscribe", || {
+        !fake.state.unsubscribed.lock().unwrap().is_empty()
+    })
+    .await;
+    let uri = "x://job/0";
+    assert_check(&wait(&h, "web", uri).await, "web", uri, FIRST);
+    let mut wire = fake.state.wire.lock().unwrap().clone();
+    wire.retain(|line| line.ends_with(" x://job/0"));
+    assert_eq!(
+        wire,
+        [
+            "subscribe x://job/0",
+            "unsubscribe x://job/0",
+            "unsubscribed x://job/0",
+            "subscribe x://job/0",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_subscribe_takes_a_place_but_does_not_count() {
+    let fake = child().await;
+    let h = harness(&web_config(&fake, json!({})));
+    let cap = mcp_lazy_gateway::updates::MAX_SUBSCRIPTIONS;
+    for i in 0..cap {
+        wait(&h, "web", &format!("x://job/{i}")).await;
+    }
+    fake.state.subscribe_hangs.store(true, Ordering::SeqCst);
+    let uri = "x://job/new";
+    let w = Waiting::start(&h, "web", uri);
+    wait_until("the subscribe", || fake.subscribes() == cap + 1).await;
+    w.cancel.send(()).unwrap();
+    w.task.await.unwrap();
+    wait_until("the unsubscribe", || {
+        !fake.state.unsubscribed.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(*fake.state.unsubscribed.lock().unwrap(), ["x://job/0"]);
+    fake.state.subscribe_hangs.store(false, Ordering::SeqCst);
+    assert_check(&wait(&h, "web", uri).await, "web", uri, FIRST);
+    assert_eq!(fake.subscribes(), cap + 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_removed_and_added_again_asks_for_a_check() {
+    let (fake, h) = warm_web(json!({})).await;
+    let w = parked(&h, &fake, URI, 1).await;
+    h.rewrite_config(&config_of(json!({"other": stdio_server(json!({}))})));
+    h.gw.servers().await;
+    w.answer().await;
+    h.rewrite_config(&web_config(&fake, json!({})));
+    h.gw.servers().await;
+    // a finished call does not spare the first wait its round
+    warm(&h, "web").await;
+    assert_check(&wait(&h, "web", URI).await, "web", URI, LOST);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removed_server_ends_the_wait_without_the_uri() {
     let (fake, h) = warm_web(json!({})).await;
     let uri = "x://job/uri-canary";

@@ -44,6 +44,9 @@ const META_KEY: &str = "mcp-lazy-gateway";
 const READ_DETAIL: &str = "detail withheld: it may quote the resource URI";
 /// Longest wait for the live connection when a parked wait subscribes again.
 const LIVE_PEER_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a cancelled wait stays with its `resources/subscribe`, for the child to be told.
+const CANCEL_SEND_WAIT: Duration = Duration::from_secs(3);
 const NO_SUBSCRIPTIONS: &str =
     "this server does not offer resource subscriptions; use its own waiting or polling tools";
 const NO_STREAM: &str = "this server has no notification stream, so updates cannot arrive; use \
@@ -1671,9 +1674,13 @@ impl Gateway {
         cancel: &mut CancelFuture,
     ) -> Subscribe {
         // An unsubscribe of this URI that is still out must not overtake the subscribe.
+        let mut shutdown = self.shutdown_tx.subscribe();
         tokio::select! {
             biased;
             _ = &mut *cancel => return Subscribe::Cancelled,
+            _ = async { let _ = shutdown.wait_for(|v| *v).await; } => {
+                return Subscribe::Failed(SendOutcome::Aborted)
+            }
             _ = tokio::time::timeout_at(deadline, slot.updates.settled(ticket.uri())) => {}
         }
         let request = ChildRequest::Subscribe {
@@ -1697,10 +1704,16 @@ impl Gateway {
         let outcome = tokio::select! {
             biased;
             _ = &mut *cancel => {
-                // Lets `send_call` send `notifications/cancelled` to the child.
+                // Lets `send_call` send `notifications/cancelled` to the child. After a 401
+                // it is in the token refresh (a task of its own) and no longer looks.
                 let _ = stop.send(());
-                send.await;
-                return Subscribe::Cancelled;
+                tokio::select! {
+                    biased;
+                    _ = &mut send => {}
+                    _ = async { let _ = shutdown.wait_for(|v| *v).await; } => {}
+                    _ = tokio::time::sleep(CANCEL_SEND_WAIT) => {}
+                }
+                SendOutcome::Cancelled
             }
             r = &mut send => r,
         };
@@ -1712,6 +1725,16 @@ impl Gateway {
                 }
                 Subscribe::Confirmed(confirm)
             }
+            // The child may have accepted it: it takes a place, but does not count.
+            unanswered @ (SendOutcome::Cancelled | SendOutcome::Timeout) => {
+                if let Some(old) = slot.updates.hold(ticket.uri()) {
+                    self.unsubscribe(slot.clone(), peer.clone(), old);
+                }
+                match unanswered {
+                    SendOutcome::Cancelled => Subscribe::Cancelled,
+                    other => Subscribe::Failed(other),
+                }
+            }
             other => Subscribe::Failed(other),
         }
     }
@@ -1719,7 +1742,9 @@ impl Gateway {
     /// Give up a subscription; nobody waits for the answer.
     fn unsubscribe(&self, slot: Arc<ChildSlot>, peer: Peer<RoleClient>, uri: String) {
         let shutdown = self.shutdown_tx.subscribe();
+        let leaving = Leaving { slot, uri };
         tokio::spawn(async move {
+            let Leaving { slot, uri } = &leaving;
             let _ = slot
                 .send_call(
                     &peer,
@@ -1730,7 +1755,6 @@ impl Gateway {
                     None,
                 )
                 .await;
-            slot.updates.unsubscribed(&uri);
         });
     }
 
@@ -1836,6 +1860,18 @@ async fn open_peer(slot: &ChildSlot) -> Option<Peer<RoleClient>> {
         .await
         .ok()??;
     (slot.updates.stream(STREAM_OPEN_WAIT).await == StreamState::Open).then_some(peer)
+}
+
+/// A `resources/unsubscribe` that is out: dropped with its task, however that ends.
+struct Leaving {
+    slot: Arc<ChildSlot>,
+    uri: String,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.slot.updates.unsubscribed(&self.uri);
+    }
 }
 
 /// Resolves when the upstream caller cancelled or the gateway is shutting down.

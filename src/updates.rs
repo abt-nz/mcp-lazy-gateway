@@ -327,6 +327,13 @@ impl Updates {
         })
     }
 
+    /// A subscribe of `uri` was sent and not answered: the child may hold it, so it takes a
+    /// place, but it does not count. The string is a URI to unsubscribe, as in
+    /// [`Updates::confirm`].
+    pub fn hold(&self, uri: &str) -> Option<String> {
+        self.change(|i| i.hold(uri))
+    }
+
     /// The `resources/unsubscribe` of `uri` is over.
     pub fn unsubscribed(&self, uri: &str) {
         self.change(|i| i.leaving.remove(uri));

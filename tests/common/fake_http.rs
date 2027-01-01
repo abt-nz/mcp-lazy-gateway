@@ -73,6 +73,11 @@ pub struct State {
     pub subscribe_hangs: AtomicBool,
     /// The URIs of the `resources/unsubscribe` requests, in order.
     pub unsubscribed: Mutex<Vec<String>>,
+    /// `resources/unsubscribe` is answered only after this many milliseconds.
+    pub unsubscribe_delay_ms: AtomicUsize,
+    /// `subscribe <uri>`, `unsubscribe <uri>` and `unsubscribed <uri>` (its answer is about
+    /// to go out), in the order they happened.
+    pub wire: Mutex<Vec<String>>,
     /// `resources/subscribe` POSTs that reached the server.
     pub subscribes: AtomicUsize,
     /// When true, `tools/list` also lists a tool named `resources/read`.
@@ -691,6 +696,7 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
                 .unwrap()
                 .push(session.unwrap_or_default());
             state.subscribed.lock().unwrap().push(uri.to_string());
+            state.wire.lock().unwrap().push(format!("subscribe {uri}"));
             let first = state.push_on_subscribe.lock().unwrap().clone();
             if let Some(meta) = first {
                 state.push_update(uri, Some(meta));
@@ -701,7 +707,19 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
         }
         "resources/unsubscribe" if state.subscribe_cap.load(Ordering::SeqCst) => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            state
+                .wire
+                .lock()
+                .unwrap()
+                .push(format!("unsubscribe {uri}"));
             state.unsubscribed.lock().unwrap().push(uri.to_string());
+            let delay = state.unsubscribe_delay_ms.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            state
+                .wire
+                .lock()
+                .unwrap()
+                .push(format!("unsubscribed {uri}"));
             respond(&mut sock, 200, &[], Some(rpc(json!({})))).await;
         }
         "tools/list" if !state.no_tools.load(Ordering::SeqCst) => {
