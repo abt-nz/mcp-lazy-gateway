@@ -636,10 +636,8 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
     let rpc = |result: Value| json!({"jsonrpc": "2.0", "id": id.clone(), "result": result});
     match method.as_str() {
         "initialize" => {
-            let fail = state
-                .fail_inits
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-            if fail.is_ok() {
+            if state.fail_inits.load(Ordering::SeqCst) > 0 {
+                state.fail_inits.fetch_sub(1, Ordering::SeqCst);
                 respond(&mut sock, 500, &[], None).await;
                 return;
             }

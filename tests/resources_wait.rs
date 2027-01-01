@@ -761,7 +761,12 @@ async fn the_subscription_above_the_cap_is_unsubscribed_at_the_child() {
     .await;
     assert_eq!(*fake.state.unsubscribed.lock().unwrap(), ["x://job/0"]);
     // it is subscribed again, not taken for subscribed
-    assert_check(&wait(&h, "web", "x://job/0").await, "web", "x://job/0", FIRST);
+    assert_check(
+        &wait(&h, "web", "x://job/0").await,
+        "web",
+        "x://job/0",
+        FIRST,
+    );
     assert_eq!(fake.subscribes(), cap + 2);
 }
 
