@@ -175,15 +175,20 @@ async fn a_task_is_answered_while_the_child_works_and_outlives_the_request() {
     assert_eq!(r["status"], "working");
     assert_eq!(r["ttlMs"].as_u64(), Some((600 + 3600) * 1000), "{r}");
     assert_eq!(r["pollIntervalMs"], 1000);
-    assert!(r["createdAt"].is_string() && r["lastUpdatedAt"].is_string(), "{r}");
+    assert!(
+        r["createdAt"].is_string() && r["lastUpdatedAt"].is_string(),
+        "{r}"
+    );
     assert!(r.get("content").is_none(), "{r}");
     let id = r["taskId"].as_str().unwrap().to_string();
     assert!(id.starts_with("bg-"), "{id}");
 
     // neither the answer nor a late cancel of the request ends the task
     rig.wire
-        .send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
-                     "params": {"requestId": create, "reason": "late"}}))
+        .send(
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                     "params": {"requestId": create, "reason": "late"}}),
+        )
         .await;
     rig.received(1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -195,7 +200,10 @@ async fn a_task_is_answered_while_the_child_works_and_outlives_the_request() {
     let result = &done["result"];
     assert_ne!(result["isError"], true, "{done}");
     assert_eq!(result["content"][1]["text"], "slept");
-    assert!(first_line(result).ends_with(&suffix(&id, "sleep")), "{done}");
+    assert!(
+        first_line(result).ends_with(&suffix(&id, "sleep")),
+        "{done}"
+    );
     assert_eq!(rig.fake.cancels(), 0);
     assert_eq!(rig.fake.received(), 1);
 }
@@ -203,15 +211,25 @@ async fn a_task_is_answered_while_the_child_works_and_outlives_the_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_completed_task_carries_the_label_in_both_places() {
     let mut rig = Rig::new().await;
-    let id = rig.task("web", "echo", json!({"text": "over the wire"})).await;
+    let id = rig
+        .task("web", "echo", json!({"text": "over the wire"}))
+        .await;
     let done = rig.ended(&id).await;
     assert_eq!(done["status"], "completed", "{done}");
     assert_eq!(done["resultType"], "complete");
     let result = &done["result"];
     assert!(label(result).ends_with(&suffix(&id, "echo")), "{done}");
-    assert_eq!(result["structuredContent"]["gateway"]["label"], label(result));
-    assert_eq!(result["structuredContent"]["result"]["text"], "over the wire");
-    let nonce = result["_meta"]["mcp-lazy-gateway"]["nonce"].as_str().unwrap();
+    assert_eq!(
+        result["structuredContent"]["gateway"]["label"],
+        label(result)
+    );
+    assert_eq!(
+        result["structuredContent"]["result"]["text"],
+        "over the wire"
+    );
+    let nonce = result["_meta"]["mcp-lazy-gateway"]["nonce"]
+        .as_str()
+        .unwrap();
     assert!(label(result).contains(nonce), "{done}");
     let again = rig.get(&id).await;
     assert_eq!(again["result"], done["result"], "nothing is consumed");
@@ -243,7 +261,9 @@ async fn tasks_cancel_is_acknowledged_and_the_task_ends_cancelled() {
     let done = rig.ended(&id).await;
     assert_eq!(done["status"], "cancelled", "{done}");
     assert!(
-        done["statusMessage"].as_str().is_some_and(|m| !m.is_empty()),
+        done["statusMessage"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
         "{done}"
     );
     assert!(done.get("result").is_none(), "{done}");
@@ -277,7 +297,9 @@ async fn without_the_extension_the_call_is_ordinary_and_the_label_says_so() {
     // declared on discover, but not on the calls
     rig.ok("server/discover", json!({}), true).await;
     let args = json!({"text": "x"});
-    let r = rig.call("web", "echo", args.clone(), json!(true), false).await;
+    let r = rig
+        .call("web", "echo", args.clone(), json!(true), false)
+        .await;
     assert_ne!(r["resultType"], "task", "{r}");
     assert!(r.get("taskId").is_none(), "{r}");
     assert_eq!(r["content"][1]["text"], "echo:x");

@@ -96,9 +96,8 @@ async fn stop(h: &Harness) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_view_is_working_at_once_while_the_child_works() {
     let (fake, h) = web().await;
-    let view = h
-        .gw
-        .call_background(CallArgs {
+    let view =
+        h.gw.call_background(CallArgs {
             server: "web".into(),
             tool: "sleep".into(),
             args: json!({"ms": 1500}).as_object().cloned(),
@@ -390,7 +389,11 @@ async fn the_fourth_on_one_child_and_the_seventeenth_in_all_are_refused() {
         "{text}"
     );
     assert_eq!(h.audit.events().len(), before, "no audit record");
-    assert!(h.log_text().contains("background calls"), "{}", h.log_text());
+    assert!(
+        h.log_text().contains("background calls"),
+        "{}",
+        h.log_text()
+    );
 
     for i in 3..16 {
         start(i / 3).unwrap_or_else(|r| panic!("call {i}: {r}"));

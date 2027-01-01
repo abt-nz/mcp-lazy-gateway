@@ -154,7 +154,10 @@ async fn sixty_four_results_are_kept_and_the_next_drops_the_oldest() {
         assert!(store.get(id).is_some(), "only the oldest is dropped: {id}");
     }
     assert_eq!(completed(&store, &last), reply("65th"));
-    assert!(is_working(&store, &running.id), "never evicted while running");
+    assert!(
+        is_working(&store, &running.id),
+        "never evicted while running"
+    );
 }
 
 #[tokio::test(start_paused = true)]
