@@ -69,7 +69,7 @@ pub enum Outcome {
     Timeout,
     /// Upstream cancelled the call.
     Cancelled,
-    /// Gateway shutdown (stdin EOF) while the call was in flight.
+    /// Gateway shutdown (stdin EOF or a signal) while the call was in flight.
     Aborted,
     /// The transport reported a 401 (or 403 insufficient scope) for the call. The gateway
     /// did not resend it. The 401 normally answered the POST of the call, which the server
