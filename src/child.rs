@@ -244,7 +244,7 @@ const PROGRESS_GRACE: Duration = Duration::from_millis(500);
 pub struct ChildHandler {
     name: String,
     log: Arc<ProfileLog>,
-    tools_dirty: Arc<AtomicBool>,
+    tools_gen: Arc<AtomicU64>,
     progress: Arc<ProgressMap>,
 }
 
@@ -340,7 +340,7 @@ impl ClientHandler for ChildHandler {
     }
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
-        self.tools_dirty.store(true, Ordering::SeqCst);
+        self.tools_gen.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -451,8 +451,12 @@ pub struct ChildSlot {
     deps: Arc<Deps>,
     pub sem: Arc<Semaphore>,
     conn: tokio::sync::Mutex<Option<Conn>>,
-    tools: Mutex<Option<Arc<Vec<Value>>>>,
-    tools_dirty: Arc<AtomicBool>,
+    /// The cached tool list with the generation its fetch started in; it is current only
+    /// while `tools_gen` still holds that number.
+    tools: Mutex<Option<(u64, Arc<Vec<Value>>)>>,
+    /// Bumped whenever the list is invalidated: `list_changed`, a failed fetch, a new
+    /// connection.
+    tools_gen: Arc<AtomicU64>,
     breaker: Mutex<Breaker>,
     last_error: Mutex<Option<String>>,
     instructions: Mutex<Option<String>>,
@@ -523,7 +527,7 @@ impl ChildSlot {
             deps,
             conn: tokio::sync::Mutex::new(None),
             tools: Mutex::new(None),
-            tools_dirty: Arc::new(AtomicBool::new(false)),
+            tools_gen: Arc::new(AtomicU64::new(0)),
             breaker: Mutex::new(Breaker::default()),
             last_error: Mutex::new(None),
             instructions: Mutex::new(None),
@@ -568,7 +572,7 @@ impl ChildSlot {
     /// Close the connection (if any) and forget the tool cache.
     pub async fn close(&self) {
         let conn = self.conn.lock().await.take();
-        self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.forget_tools();
         if let Some(mut c) = conn {
             let _ = c.service.close_with_timeout(Duration::from_secs(3)).await;
         }
@@ -601,7 +605,7 @@ impl ChildSlot {
         let Some(mut conn) = guard.take() else {
             return false;
         };
-        self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.forget_tools();
         drop(guard);
         let _ = conn
             .service
@@ -646,12 +650,18 @@ impl ChildSlot {
         self.resources.load(Ordering::SeqCst)
     }
 
-    /// The cached tool list, unless it is absent or invalidated by `list_changed`.
+    /// The cached tool list, unless it is absent or invalidated.
     pub fn cached_tools(&self) -> Option<Arc<Vec<Value>>> {
-        if self.tools_dirty.load(Ordering::SeqCst) {
-            return None;
-        }
-        self.tools.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let cache = self.tools.lock().unwrap_or_else(|e| e.into_inner());
+        let (generation, list) = cache.as_ref()?;
+        (*generation == self.tools_gen.load(Ordering::SeqCst)).then(|| list.clone())
+    }
+
+    /// Drop the tool cache: it must not be answered from as current any more. A fetch
+    /// that is still in flight will not install its list either.
+    pub fn forget_tools(&self) {
+        self.tools_gen.fetch_add(1, Ordering::SeqCst);
+        self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     pub fn failures(&self) -> u32 {
@@ -696,7 +706,7 @@ impl ChildSlot {
         if let Some(old) = guard.take() {
             drop(old);
         }
-        self.tools.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.forget_tools();
 
         let now = Instant::now();
         if let Err(reason) = self
@@ -724,7 +734,6 @@ impl ChildSlot {
                 self.resources.store(resources, Ordering::SeqCst);
                 *self.instructions.lock().unwrap_or_else(|e| e.into_inner()) =
                     info.and_then(|i| i.instructions.clone());
-                self.tools_dirty.store(false, Ordering::SeqCst);
                 let peer = conn.peer.clone();
                 self.conn_epoch.fetch_add(1, Ordering::SeqCst);
                 self.stdio_dead.store(false, Ordering::SeqCst);
@@ -1011,7 +1020,7 @@ impl ChildSlot {
         ChildHandler {
             name: self.name.clone(),
             log: self.deps.log.clone(),
-            tools_dirty: self.tools_dirty.clone(),
+            tools_gen: self.tools_gen.clone(),
             progress: self.progress.clone(),
         }
     }
@@ -1129,19 +1138,29 @@ impl ChildSlot {
 
     // ----- tools/list ----------------------------------------------------------------
 
-    /// Fetch the full tool list (all pages) and install it as the cache.
+    /// Fetch the full tool list (all pages) and install it as the cache. All of it, the
+    /// handling of a 401 included, ends by `deadline`.
     pub async fn fetch_tools(
         &self,
         peer: &Peer<RoleClient>,
         deadline: Instant,
         login: LoginStart,
     ) -> Result<Arc<Vec<Value>>, GwError> {
-        // Clear the flag first (a list_changed arriving during the fetch keeps it set),
-        // but only a successful fetch may leave it cleared.
-        let was_dirty = self.tools_dirty.swap(false, Ordering::SeqCst);
-        let r = self.fetch_tools_inner(peer, deadline, login).await;
-        if r.is_err() && was_dirty {
-            self.tools_dirty.store(true, Ordering::SeqCst);
+        // Taken before the fetch: an invalidation during it keeps its list out of the cache.
+        let generation = self.tools_gen.load(Ordering::SeqCst);
+        // A token refresh after a 401 runs on its own task, so giving up here loses nothing.
+        let r = tokio::time::timeout_at(deadline, self.fetch_tools_inner(peer, deadline, login))
+            .await
+            .unwrap_or_else(|_| Err(GwError::transport_not_sent("tools/list timed out")));
+        match &r {
+            Ok(list) => {
+                let mut cache = self.tools.lock().unwrap_or_else(|e| e.into_inner());
+                if generation == self.tools_gen.load(Ordering::SeqCst) {
+                    *cache = Some((generation, list.clone()));
+                }
+            }
+            // A failed fetch drops the list: an old one is never current again.
+            Err(_) => self.forget_tools(),
         }
         r
     }
@@ -1204,9 +1223,7 @@ impl ChildSlot {
                 break;
             }
         }
-        let arc = Arc::new(all);
-        *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = Some(arc.clone());
-        Ok(arc)
+        Ok(Arc::new(all))
     }
 
     /// `tools/list` was answered with 401. Nothing was run (it is a read). Mark the
@@ -1249,15 +1266,51 @@ impl ChildSlot {
             match tokio::time::timeout_at(deadline, self.ensure_connected(connect_timeout, login))
                 .await
             {
-                Err(_) => {
-                    return Err(GwError::transport_not_sent(format!(
-                        "connect timed out after {}s",
-                        connect_timeout.as_secs()
-                    )))
-                }
-                Ok(r) => r?,
+                Err(_) => Err(GwError::transport_not_sent(format!(
+                    "connect timed out after {}s",
+                    connect_timeout.as_secs()
+                ))),
+                Ok(r) => r,
             };
-        self.fetch_tools(&peer, deadline, login).await
+        match peer {
+            Ok(peer) => self.fetch_tools(&peer, deadline, login).await,
+            Err(e) => {
+                self.forget_tools();
+                Err(e)
+            }
+        }
+    }
+
+    /// The peer of the current connection if it is usable; never connects.
+    async fn live_peer(&self) -> Option<Peer<RoleClient>> {
+        let guard = self.conn.lock().await;
+        let c = guard.as_ref()?;
+        (!c.peer.is_transport_closed() && !self.stdio_dead.load(Ordering::SeqCst))
+            .then(|| c.peer.clone())
+    }
+
+    /// Fetch the tool list again on the live connection; `None` when there is none (also
+    /// while one is only being set up). Never connects and never starts a login.
+    pub async fn reread_tools(
+        &self,
+        timeout: Duration,
+    ) -> Option<Result<Arc<Vec<Value>>, GwError>> {
+        let deadline = Instant::now() + timeout;
+        let peer = tokio::time::timeout_at(deadline, self.live_peer())
+            .await
+            .ok()??;
+        // A due token refresh counts against the same deadline.
+        let ready = tokio::time::timeout_at(deadline, self.oauth_pre(LoginStart::ReportOnly))
+            .await
+            .unwrap_or_else(|_| Err(GwError::transport_not_sent("tools/list timed out")));
+        if let Err(e) = ready {
+            self.forget_tools();
+            return Some(Err(e));
+        }
+        Some(
+            self.fetch_tools(&peer, deadline, LoginStart::ReportOnly)
+                .await,
+        )
     }
 
     // ----- tools/call, resources/read ------------------------------------------------

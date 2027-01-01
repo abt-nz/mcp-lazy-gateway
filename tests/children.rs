@@ -91,9 +91,11 @@ async fn http_list_call_label_and_audit() {
     let r = h.call("web", "echo", json!({"text": "hi"})).await;
     assert!(!is_error(&r), "{}", text_of(&r));
     let label = r["content"][0]["text"].as_str().unwrap();
-    assert!(label.contains("server: web [PROD]"), "{label}");
-    assert!(label.contains("Example HTTP child"));
-    assert!(label.contains("untrusted output of server \"web\""));
+    assert!(
+        label.starts_with("[mcp-lazy-gateway] web [PROD]: untrusted output below, nonce "),
+        "{label}"
+    );
+    assert!(!label.contains("Example HTTP child"), "{label}");
     let nonce = r["_meta"]["mcp-lazy-gateway"]["nonce"].as_str().unwrap();
     assert_eq!(nonce.len(), 24);
     assert!(label.contains(nonce));
@@ -134,11 +136,10 @@ async fn denied_tool_is_checked_before_any_connect() {
     assert!(is_error(&r));
     let t = text_of(&r);
     assert!(
-        t.contains("not allowed by policy")
-            && t.contains("web")
-            && t.contains("Example HTTP child"),
+        t.contains("not allowed by policy") && t.contains("server: web"),
         "{t}"
     );
+    assert!(!t.contains("Example HTTP child"), "{t}");
     assert_eq!(
         fake.state.inits.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -177,10 +178,14 @@ async fn label_says_the_arguments_were_validated() {
         json!({"web": http_server(&fake.url(), json!({}))}),
     ));
     let r = h.call("web", "echo", json!({"text": "x"})).await;
-    assert!(r["content"][0]["text"]
+    assert!(!r["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("validated against the child's input schema"));
+        .contains("arguments"));
+    assert_eq!(
+        r["_meta"]["mcp-lazy-gateway"]["arguments"],
+        "validated against the child's input schema"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -563,12 +568,10 @@ async fn refresh_reports_partial_results_and_never_bypasses_the_breaker() {
     let echo: Vec<_> = rows.iter().filter(|r| r["name"] == "echo").collect();
     assert_eq!(echo.len(), 1);
     assert_eq!(echo[0]["servers"].as_array().unwrap().len(), 2);
-    assert!(echo[0]["servers"]
-        .to_string()
-        .contains("Example HTTP child"));
-    assert!(echo[0]["servers"]
-        .to_string()
-        .contains("Example stdio child"));
+    assert!(!v["tools"].to_string().contains("Example HTTP child"));
+    let info = v["servers"].to_string();
+    assert!(info.contains("Example HTTP child"), "{info}");
+    assert!(info.contains("Example stdio child"), "{info}");
     // two more refreshes open the breaker; the next one reports it instead of connecting
     tools_of(&h, None, &[], None, true).await;
     tools_of(&h, None, &[], None, true).await;
@@ -733,7 +736,7 @@ async fn hot_reload_policy_only_keeps_the_connection_and_url_change_makes_a_new_
     h.rewrite_config(&config_of(json!({"web": http_server(&url, json!({"allow": ["echo", "sleep"], "description": "Beta"}))})));
     let r = h.call("web", "sleep", json!({"ms": 10})).await;
     assert!(!is_error(&r), "{}", text_of(&r));
-    assert!(r["content"][0]["text"].as_str().unwrap().contains("Beta"));
+    assert_eq!(r["_meta"]["mcp-lazy-gateway"]["description"], "Beta");
     assert_eq!(inits(), 1, "policy-only change keeps the connection");
     assert_eq!(h.gw.slot_for_test("web").unwrap().generation(), gen1);
 

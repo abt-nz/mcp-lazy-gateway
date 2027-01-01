@@ -72,6 +72,14 @@ pub struct State {
     pub shadow_tool: AtomicBool,
     /// When true, `tools/list` answers "method not found": a child with no tools.
     pub no_tools: AtomicBool,
+    /// Replaces the whole built-in `tools/list` array when set (no `list_changed` is sent).
+    pub tool_list: Mutex<Option<Value>>,
+    /// When true, `tools/list` answers a JSON-RPC error.
+    pub list_fails: AtomicBool,
+    /// `tools/list` answers only after this many milliseconds.
+    pub list_delay_ms: AtomicUsize,
+    /// When true, `tools/call` answers a JSON-RPC error.
+    pub call_rpc_error: AtomicBool,
     next_session: AtomicUsize,
 }
 
@@ -464,10 +472,23 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
             .await;
         }
         "tools/list" if !state.no_tools.load(Ordering::SeqCst) => {
-            let all = tools(
-                state.late_tool.load(Ordering::SeqCst),
-                state.shadow_tool.load(Ordering::SeqCst),
-            );
+            let delay = state.list_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            }
+            if state.list_fails.load(Ordering::SeqCst) {
+                let body = json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32603, "message": "listing broke"}});
+                respond(&mut sock, 200, &[], Some(body)).await;
+                return;
+            }
+            let replaced = state.tool_list.lock().unwrap().clone();
+            let all = replaced.unwrap_or_else(|| {
+                tools(
+                    state.late_tool.load(Ordering::SeqCst),
+                    state.shadow_tool.load(Ordering::SeqCst),
+                )
+            });
             respond(&mut sock, 200, &[], Some(rpc(json!({"tools": all})))).await;
         }
         "resources/read" => {
@@ -524,6 +545,12 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream) {
                 None => {}
             }
             state.executed.fetch_add(1, Ordering::SeqCst);
+            if state.call_rpc_error.load(Ordering::SeqCst) {
+                let body = json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32000, "message": "child broke"}});
+                respond(&mut sock, 200, &[], Some(body)).await;
+                return;
+            }
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             match name {

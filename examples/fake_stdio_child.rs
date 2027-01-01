@@ -104,6 +104,12 @@ fn main() {
                 reply(json!({"contents": [item]}));
             }
             "tools/list" => {
+                // Dies instead of answering once the named file exists.
+                if std::env::var_os("FAKE_DIE_ON_LIST_FILE")
+                    .is_some_and(|f| std::path::Path::new(&f).exists())
+                {
+                    std::process::exit(1);
+                }
                 let all = tool_defs(late);
                 let start = params
                     .get("cursor")

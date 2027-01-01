@@ -259,7 +259,7 @@ async fn call_is_refused_when_its_started_record_cannot_be_written() {
         t.contains("not sent") && t.contains("audit") && t.contains("gateway error"),
         "{t}"
     );
-    assert!(t.contains("web") && t.contains("Example HTTP child"), "{t}");
+    assert!(t.contains("server: web"), "{t}");
     assert_eq!(fake.received(), 0, "nothing may reach the child");
     assert_eq!(fake.state.inits.load(Ordering::SeqCst), 0);
 }
@@ -550,10 +550,7 @@ async fn reply_conversion_failure_still_names_server_and_warns() {
     )
     .unwrap();
     let text = format!("{resp:?}");
-    assert!(
-        text.contains("local") && text.contains("Example stdio child"),
-        "{text}"
-    );
+    assert!(text.contains("server: local"), "{text}");
     assert!(text.contains("may have executed"), "{text}");
 }
 

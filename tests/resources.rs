@@ -249,7 +249,7 @@ async fn bad_arguments_are_refused_before_any_connect() {
             t.contains("resources/read takes exactly one argument") && t.contains("not sent"),
             "{args}: {t}"
         );
-        assert!(t.contains("web") && t.contains("Example HTTP child"), "{t}");
+        assert!(t.contains("server: web"), "{t}");
         assert_eq!(meta(&r)["errorClass"], "gateway");
         assert!(
             matches!(last_outcome(&h), Outcome::NotSent(_)),
@@ -322,7 +322,7 @@ fn assert_denied(h: &Harness, r: &Value, case: &str) {
     assert!(is_error(r), "{case}: {r}");
     let t = text_of(r);
     assert!(t.contains("not allowed by policy"), "{case}: {t}");
-    assert!(t.contains("web") && t.contains("Example HTTP child"), "{t}");
+    assert!(t.contains("server: web"), "{t}");
     assert_eq!(meta(r)["errorClass"], "gateway");
     let ev = h.audit.events();
     assert!(
@@ -475,10 +475,8 @@ async fn the_label_comes_first_and_the_child_text_is_unmodified() {
     let nonce = nonce_of(&r);
     assert_eq!(nonce.len(), 24);
     let label = blocks(&r)[0]["text"].as_str().unwrap();
-    assert!(label.contains("server: web [PROD]"), "{label}");
-    assert!(label.contains("Example HTTP child"), "{label}");
     assert!(
-        label.contains("untrusted output of server \"web\""),
+        label.starts_with("[mcp-lazy-gateway] web [PROD]: untrusted output below, nonce "),
         "{label}"
     );
     assert!(label.contains(nonce), "{label}");
@@ -658,8 +656,7 @@ async fn a_child_error_is_labelled_and_named() {
     let b = blocks(&r);
     assert_eq!(b.len(), 2, "{r}");
     let label = b[0]["text"].as_str().unwrap();
-    assert!(label.contains("server: web"), "{label}");
-    assert!(label.contains("Example HTTP child"), "{label}");
+    assert!(label.starts_with("[mcp-lazy-gateway] web"), "{label}");
     assert!(label.contains("untrusted"), "{label}");
     assert!(label.contains(nonce_of(&r)), "{label}");
     let t = b[1]["text"].as_str().unwrap();
@@ -683,10 +680,7 @@ async fn connect_failures_count_for_the_breaker_and_reads_respect_it() {
             is_error(&r) && t.contains("cannot connect"),
             "attempt {i}: {t}"
         );
-        assert!(
-            t.contains("dead") && t.contains("Example HTTP child"),
-            "{t}"
-        );
+        assert!(t.contains("server: dead"), "{t}");
     }
     let r = read(&h, "dead", "x://a").await;
     assert!(

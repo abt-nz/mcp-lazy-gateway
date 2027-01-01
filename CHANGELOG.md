@@ -7,6 +7,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The label of an `mcp_call` answer is one line: the server, `[PROD]` for a prod server and the nonce. It
+  no longer carries the configured description, and speaks of the arguments only when they were not
+  validated. The first line of an error reply no longer carries the description either.
+- The shape of `structuredContent` changed: `gateway` holds only `label`, `gateway.meta` is gone. The full
+  meta stays in `_meta["mcp-lazy-gateway"]`.
+- `mcp_tools` tool rows no longer have `serverDescription`; the description is listed once per server in
+  `servers` / `notChecked`. With `names` a row entry holds `server` and the full `tool` object, without the
+  shortened `description` copy.
+- `mcp_tools` with `server` or `names` reads the tool lists from the children again instead of answering
+  from the cache. Without `server`, only connected children are read and no connection is opened.
+
+### Fixed
+
+- A tool list that could not be read again is no longer answered from the old cache.
+- `mcp_call` no longer refuses arguments because of an outdated cached schema: it reads the tool list once
+  more and validates again before refusing.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
