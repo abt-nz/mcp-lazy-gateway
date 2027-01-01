@@ -41,6 +41,10 @@ impl Rig {
     /// `srv` is the OAuth server (`srv_extra` is merged over its config); `others` are
     /// further servers by name.
     async fn build(srv_extra: Value, others: Value) -> Rig {
+        Rig::build_with(srv_extra, others, Knobs::default()).await
+    }
+
+    async fn build_with(srv_extra: Value, others: Value, knobs: Knobs) -> Rig {
         let fake = FakeOAuth::start().await;
         fake.add_client(CLIENT_ID, Some(CLIENT_SECRET), "client_secret_post");
         let web = FakeHttp::start().await;
@@ -52,7 +56,7 @@ impl Rig {
         link(&web, &fake);
         let mut servers = others.as_object().cloned().unwrap_or_default();
         servers.insert("srv".to_string(), http_server(&web.url(), srv_extra));
-        let h = harness_oauth(&config_of(Value::Object(servers)), Knobs::default());
+        let h = harness_oauth(&config_of(Value::Object(servers)), knobs);
         Rig {
             h,
             web,
@@ -811,6 +815,76 @@ async fn t_r2_a_401_on_tools_list_is_an_auth_error_and_the_next_call_recovers() 
     assert!(!is_error(&r), "{r}");
     assert_eq!(rig.inits(), inits0 + 1, "the next call reconnected");
     assert_eq!(rig.web.executed(), exec0 + 1);
+}
+
+/// A names search with no `server`: only live connections are re-read.
+fn names_search() -> ToolsArgs {
+    ToolsArgs {
+        names: vec!["echo".to_string()],
+        ..ToolsArgs::default()
+    }
+}
+
+#[tokio::test]
+async fn a_names_search_with_a_rejected_token_starts_no_login() {
+    let rig = Rig::new().await;
+    rig.seed_client();
+    let (a, _) = rig.seed_live(3600);
+    assert!(!is_error(&rig.echo().await));
+    let inits0 = rig.inits();
+    rig.fake.revoke(&a);
+    rig.fake.next_token_error.lock().unwrap().push_back((
+        400,
+        json!({"error": "invalid_grant", "error_description": "gone"}),
+    ));
+    let r = rig.h.gw.tools(names_search()).await;
+    assert!(!is_error(&r), "{r}");
+    let v = json_of(&r);
+    let err = v["servers"][0]["error"].as_str().unwrap_or("");
+    assert!(err.contains("login required"), "{v}");
+    assert!(!rig.pending_path().exists(), "no pending login was created");
+    assert!(auth_events(&rig.h.audit, "login-start").is_empty());
+    assert!(!r.to_string().contains("authorizationUrl"), "{r}");
+    assert!(!text_of(&r).contains("/authorize"), "{r}");
+    assert_eq!(rig.inits(), inits0, "no new connection");
+}
+
+#[tokio::test]
+async fn a_reread_does_not_wait_past_its_timeout_for_the_token_endpoint() {
+    let knobs = Knobs {
+        connect_timeout: Duration::from_secs(2),
+        ..Knobs::default()
+    };
+    let rig = Rig::build_with(json!({"auth": "oauth"}), json!({}), knobs).await;
+    rig.seed_client();
+    rig.seed_live(3600);
+    assert!(!is_error(&rig.echo().await));
+    // the token is due for refresh, and the token endpoint hangs
+    rig.edit_tokens(|t| t.expires_at = Some(now() + 60));
+    rig.fake.token_delay_ms.store(20_000, Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    let r = rig.h.gw.tools(names_search()).await;
+    assert!(start.elapsed() < Duration::from_secs(10), "{r}");
+    let v = json_of(&r);
+    let err = v["servers"][0]["error"].as_str().unwrap_or("");
+    assert!(err.contains("timed out"), "{v}");
+}
+
+#[tokio::test]
+async fn a_call_rereading_after_a_401_keeps_its_deadline() {
+    let rig = Rig::build(json!({"auth": "oauth", "timeout_s": 2}), json!({})).await;
+    rig.seed_client();
+    let (a, _) = rig.seed_live(3600);
+    assert!(!is_error(&rig.echo().await));
+    // the cached schema refuses, the re-read is answered 401 and the refresh hangs
+    rig.fake.revoke(&a);
+    rig.fake.token_delay_ms.store(20_000, Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    let r = rig.h.call("srv", "echo", json!({"text": 5})).await;
+    assert!(start.elapsed() < Duration::from_secs(10), "{r}");
+    assert!(is_error(&r), "{r}");
+    assert!(text_of(&r).contains("re-reading tools/list failed"), "{r}");
+    assert_eq!(rig.web.received(), 1, "the call was not sent");
 }
 
 #[tokio::test]

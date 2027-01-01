@@ -217,6 +217,8 @@ async fn a_resource_read_says_why_there_was_no_validation() {
     assert_eq!(label_of(&r), want);
 }
 
+// End to end only: the validator's reasons do not quote the schema today. The sanitising of
+// a reason is tested beside `label_reason` in src/gateway.rs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hostile_schema_cannot_add_label_lines() {
     let fake = FakeHttp::start().await;

@@ -366,14 +366,9 @@ impl Gateway {
             Self::prod_tag(Some(cfg)),
         );
         if let Some(why) = unchecked {
-            // Scrub first, then cap: a cut must not split a secret and leak its prefix.
-            let why = self.sc(why).replace(
-                |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
-                " ",
-            );
             text.push_str(&format!(
                 "; arguments NOT validated ({})",
-                cap_chars(&why, DESC_CAP)
+                label_reason(&self.deps.scrubber, why)
             ));
         }
         let note = unchecked.map_or_else(
@@ -593,7 +588,7 @@ impl Gateway {
         }
 
         if let Some(s) = &a.server {
-            // A single named server that failed is an error reply with its name+description.
+            // A single named server that failed is an error reply naming that server.
             if let Some(Some(Err(e))) = results.get(s) {
                 let mut reply = self.gw_error_reply(s, snap.server(s), e);
                 // A failed tools/list says nothing about resources: keep the hint.
@@ -1238,5 +1233,39 @@ fn url_query(url: &str) -> Option<&str> {
         None
     } else {
         Some(q)
+    }
+}
+
+/// The reason of an unvalidated call as the label shows it: secrets scrubbed, one line,
+/// capped. It may quote the child's schema, which must not add label lines.
+fn label_reason(scrubber: &Scrubber, why: &str) -> String {
+    // Scrub first, then cap: a cut must not split a secret and leak its prefix.
+    let why = scrubber.scrub(why).replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    );
+    cap_chars(&why, DESC_CAP)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_label_reason_is_one_capped_line_without_secrets() {
+        let scrubber = Scrubber::new();
+        let out = label_reason(&scrubber, "a\nb\rc\u{2028}d\u{2029}e\tf\u{85}g");
+        assert_eq!(out, "a b c d e f g");
+
+        let out = label_reason(&scrubber, &"x".repeat(DESC_CAP + 50));
+        assert_eq!(out, format!("{}\u{2026}", "x".repeat(DESC_CAP)));
+
+        // The secret starts before the cap and ends after it: no part of it may remain.
+        let secret = "SECRET-VALUE-0123456789";
+        scrubber.add_secret(secret);
+        let why = format!("{}{secret} tail", "x".repeat(DESC_CAP - 8));
+        let out = label_reason(&scrubber, &why);
+        assert!(!out.contains("SECRET"), "{out}");
+        assert!(out.chars().count() <= DESC_CAP + 1, "{out}");
     }
 }
