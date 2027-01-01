@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
 ### Changed
 
 - The label of an `mcp_call` answer is one line: the server, `[PROD]` for a prod server and the nonce. It
